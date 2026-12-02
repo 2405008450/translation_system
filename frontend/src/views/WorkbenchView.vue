@@ -540,6 +540,30 @@ const canStartProofreadingGeneration = computed(() => props.mergeViewId
   proofreadingContext.value?.can_generate !== false
   && ['ready', 'partial_failed', 'failed', 'canceled', 'completed'].includes(proofreadingContext.value?.batch_status || '')
 ))
+const proofreadingGenerationDisabledReason = computed(() => {
+  if (proofreadingGenerating.value) return '正在启动校对，请稍候。'
+  if (props.mergeViewId) {
+    if (mergeProofreadingActive.value) return '当前视图已有校对任务正在运行，请等待完成或取消后重试。'
+    if (!canStartProofreadingGeneration.value) return '请先选择需要校对的文件。'
+    return ''
+  }
+  const context = proofreadingContext.value
+  if (!context) return '正在加载校对信息，请稍候。'
+  if (['queued', 'running', 'canceling'].includes(context.batch_status || '')) {
+    return context.batch_status === 'canceling'
+      ? '正在取消校对，请等待取消完成后重试。'
+      : '校对任务正在排队或运行，请等待完成或取消后重试。'
+  }
+  if (context.can_generate === false) {
+    // 使用文件整体统计，避免把当前分页或筛选结果误判为全部已确认。
+    if (activeFileSegmentTotal.value > 0 && confirmedSegmentCount.value === activeFileSegmentTotal.value) {
+      return '全部句段已确认，自动校对会跳过已确认内容。如需再次校对，请先取消待校对句段的确认状态；现有译文会保留。'
+    }
+    return '当前没有可自动校对的句段。请检查句段是否已有译文、尚未确认、未受保护，并确认你有该阶段的编辑权限。'
+  }
+  if (!canStartProofreadingGeneration.value) return '当前任务尚未准备好校对，请先完成前序阶段。'
+  return ''
+})
 const proofreadingGenerationButtonLabel = computed(() => {
   if (props.mergeViewId && mergeProofreadingActive.value) return 'LLM 校对中'
   const status = proofreadingContext.value?.batch_status || ''
@@ -5255,8 +5279,9 @@ function handleConfirmCurrentFromMenu() {
   confirmCurrentSentence()
 }
 
-function parseConfirmationRangeValue(value: string) {
-  const normalized = value.trim()
+function parseConfirmationRangeValue(value: string | number) {
+  // number 输入框的 v-model 会自动转成数字，清空时则返回字符串。
+  const normalized = String(value).trim()
   if (!normalized) {
     return null
   }
@@ -5284,7 +5309,7 @@ function resolveConfirmationRange() {
     toast.warn('句段范围起始值不能大于结束值。')
     return null
   }
-  if (activeFileSegmentTotal.value > 0 && start > activeFileSegmentTotal.value) {
+  if (activeFileSegmentTotal.value > 0 && end > activeFileSegmentTotal.value) {
     toast.warn(`当前文件只有 ${activeFileSegmentTotal.value} 个句段。`)
     return null
   }
@@ -5293,6 +5318,15 @@ function resolveConfirmationRange() {
 
 function formatConfirmationRange(start: number, end: number) {
   return start === end ? String(start) : `${start}~${end}`
+}
+
+async function refreshProofreadingAfterConfirmation() {
+  if (props.mergeViewId) {
+    await loadMergeProofreadingContexts()
+  } else if (hasWorkflowProofreading.value || isProofreadingWorkbench.value) {
+    const fileId = activeWorkbenchFileId.value || props.id
+    if (fileId) await loadProofreadingBaselines(fileId)
+  }
 }
 
 async function confirmAndMoveToNextUnconfirmed() {
@@ -5329,6 +5363,7 @@ async function confirmAndMoveToNextUnconfirmed() {
 }
 
 async function handleConfirmRangeSegments() {
+  if (confirmationActionLoading.value || confirmJumpActionLoading.value) return
   if (isMergeWorkbench.value && !activeMergeViewFile.value) {
     toast.warn('请先选中一个句段，以确定要确认范围的当前文件。')
     return
@@ -5361,9 +5396,11 @@ async function handleConfirmRangeSegments() {
   } finally {
     confirmationActionLoading.value = false
   }
+  await refreshProofreadingAfterConfirmation()
 }
 
 async function handleConfirmAllSegments(target: LLMMergeTarget = 'current_file') {
+  if (confirmationActionLoading.value || confirmJumpActionLoading.value) return
   const isViewTarget = target === 'merge_view'
   const count = isViewTarget ? mergeViewConfirmableSegmentCount.value : confirmableSegmentCount.value
   const scopeText = isViewTarget ? '当前视图' : '当前文件'
@@ -5384,9 +5421,11 @@ async function handleConfirmAllSegments(target: LLMMergeTarget = 'current_file')
   } finally {
     confirmationActionLoading.value = false
   }
+  await refreshProofreadingAfterConfirmation()
 }
 
 async function handleCancelAllSegmentConfirmations(target: LLMMergeTarget = 'current_file') {
+  if (confirmationActionLoading.value || confirmJumpActionLoading.value) return
   const isViewTarget = target === 'merge_view'
   const count = isViewTarget ? mergeViewConfirmedSegmentCount.value : confirmedSegmentCount.value
   const scopeText = isViewTarget ? '当前视图' : '当前文件'
@@ -5398,9 +5437,9 @@ async function handleCancelAllSegmentConfirmations(target: LLMMergeTarget = 'cur
 
   closeConfirmMenu()
   const accepted = await confirm({
-    title: '确认全部取消',
+    title: '取消全部句段的确认状态',
     message: `确定要取消${scopeText}全部 ${count} 个已确认句段的确认状态吗？译文内容会保留，但这些句段将不再显示为已确认。`,
-    confirmText: '全部取消',
+    confirmText: '取消全部确认',
     cancelText: t('common.actions.cancel'),
     danger: true,
   })
@@ -5419,6 +5458,7 @@ async function handleCancelAllSegmentConfirmations(target: LLMMergeTarget = 'cur
   } finally {
     confirmationActionLoading.value = false
   }
+  await refreshProofreadingAfterConfirmation()
 }
 
 function showRibbonPlaceholder(name: string) {
@@ -7623,6 +7663,34 @@ function redoActiveSegmentEdit() {
 
 const selectedSentenceIds = ref<Set<string>>(new Set())
 const segmentSelectionAnchorId = ref<string | null>(null)
+const allPageSegmentsSelected = computed(() => editorSegments.value.length > 0
+  && editorSegments.value.every(segment => selectedSentenceIds.value.has(segmentKeyOf(segment))))
+
+function togglePageSegmentSelection() {
+  if (allPageSegmentsSelected.value) {
+    selectedSentenceIds.value = new Set()
+    segmentSelectionAnchorId.value = null
+    return
+  }
+  selectedSentenceIds.value = new Set(editorSegments.value.map(segmentKeyOf))
+  segmentSelectionAnchorId.value = editorSegments.value[0] ? segmentKeyOf(editorSegments.value[0]) : null
+}
+
+function clearSegmentSelection() {
+  selectedSentenceIds.value = new Set()
+  segmentSelectionAnchorId.value = null
+}
+
+// 翻页或筛选后移除不在当前列表中的选择，避免批量操作误包含隐藏句段。
+watch(() => editorSegments.value.map(segmentKeyOf), keys => {
+  const visibleKeys = new Set(keys)
+  if ([...selectedSentenceIds.value].some(key => !visibleKeys.has(key))) {
+    selectedSentenceIds.value = new Set([...selectedSentenceIds.value].filter(key => visibleKeys.has(key)))
+  }
+  if (segmentSelectionAnchorId.value && !visibleKeys.has(segmentSelectionAnchorId.value)) {
+    segmentSelectionAnchorId.value = null
+  }
+})
 const lastSourceCaretOffset = ref<number | null>(null)
 
 // 判断当前文件是否为 CAD 文件（DWG/DXF）
@@ -8115,7 +8183,7 @@ function handleSegmentClick(sentenceId: string, event: MouseEvent) {
     } else {
       selectSegmentRange(anchorId, sentenceId)
     }
-    segmentSelectionAnchorId.value = sentenceId
+    segmentSelectionAnchorId.value = anchorId || sentenceId
     segmentStore.setActiveSentence(sentenceId)
     return
   }
@@ -9747,6 +9815,8 @@ function handleClickOutside(event: MouseEvent) {
   if (
     !target.closest('.workbench-confirm-menu')
     && !target.closest('.workbench-confirm-menu__dropdown')
+    && !target.closest('.confirm-segment-menu')
+    && !target.closest('.confirm-segment-menu__dropdown')
   ) {
     openConfirmMenu.value = false
   }
@@ -9756,12 +9826,6 @@ function handleClickOutside(event: MouseEvent) {
     && !target.closest('.workbench-revision-trigger')
   ) {
     openRevisionMenu.value = null
-  }
-  if (
-    !target.closest('.confirm-segment-menu')
-    && !target.closest('.confirm-segment-menu__dropdown')
-  ) {
-    openConfirmMenu.value = false
   }
   if (
     segmentScreeningPopoverOpen.value
@@ -10374,7 +10438,8 @@ onBeforeRouteLeave(async () => {
             data-testid="proofreading-generate-button"
             type="button"
             :disabled="!canStartProofreadingGeneration || proofreadingGenerating"
-            :title="canStartProofreadingGeneration ? '配置提示词并调用 LLM 生成校对建议' : proofreadingGenerationButtonLabel"
+            :title="proofreadingGenerationDisabledReason || '配置提示词并调用 LLM 生成校对建议'"
+            :aria-describedby="proofreadingGenerationDisabledReason ? 'proofreading-generation-disabled-reason' : undefined"
             @click="openProofreadingGenerateDialog"
           >
             <Loader2 v-if="proofreadingGenerating || ['queued', 'running', 'canceling'].includes(proofreadingContext?.batch_status || '')" class="lucide-spin" :size="15" />
@@ -10454,6 +10519,9 @@ onBeforeRouteLeave(async () => {
         <strong>{{ Math.round(proofreadingExportProgress) }}%</strong>
       </div>
 
+      <p v-if="!isAlignmentWorkbench && proofreadingGenerationDisabledReason" id="proofreading-generation-disabled-reason" class="proofreading-generation-hint" role="status">
+        <Info :size="14" aria-hidden="true" /><span>{{ proofreadingGenerationDisabledReason }}</span>
+      </p>
       <div v-if="!isAlignmentWorkbench" class="proofreading-workbench-toolbar__info-strip">
         <span class="proofreading-workbench-toolbar__info-item">
           <Bot :size="13" />模型：<strong>{{ proofreadingModelLabel }}</strong>
@@ -10757,7 +10825,9 @@ onBeforeRouteLeave(async () => {
             </span>
             <span class="tool-line"><span class="label">{{ t('workbench.ribbon.confirmSegment') }}</span></span>
           </button>
-          <div v-if="openConfirmMenu" class="workbench-confirm-menu__dropdown" role="menu">
+          <div v-if="openConfirmMenu" class="workbench-confirm-menu__dropdown" role="menu"
+            @keydown.esc.stop.prevent="closeConfirmMenu">
+            <p class="workbench-confirm-menu__scope" role="note">批量确认或取消确认作用于当前文件全部分页，不受列表勾选影响。</p>
             <button
               data-testid="workbench-confirm-current"
               type="button"
@@ -10786,10 +10856,12 @@ onBeforeRouteLeave(async () => {
                   class="workbench-confirm-menu__range-input"
                   type="number"
                   min="1"
+                  :max="activeFileSegmentTotal || undefined"
+                  :disabled="confirmationActionLoading"
                   inputmode="numeric"
                   placeholder="起始"
                   aria-label="确认范围起始编号"
-                  @keydown.enter.prevent="void handleConfirmRangeSegments()"
+                  @keydown.enter.stop.prevent="void handleConfirmRangeSegments()"
                 />
                 <span aria-hidden="true">~</span>
                 <input
@@ -10797,10 +10869,12 @@ onBeforeRouteLeave(async () => {
                   class="workbench-confirm-menu__range-input"
                   type="number"
                   min="1"
+                  :max="activeFileSegmentTotal || undefined"
+                  :disabled="confirmationActionLoading"
                   inputmode="numeric"
                   placeholder="结束"
                   aria-label="确认范围结束编号"
-                  @keydown.enter.prevent="void handleConfirmRangeSegments()"
+                  @keydown.enter.stop.prevent="void handleConfirmRangeSegments()"
                 />
               </div>
               <button
@@ -10820,7 +10894,7 @@ onBeforeRouteLeave(async () => {
               :disabled="confirmationActionLoading || confirmableSegmentCount === 0 || (isMergeWorkbench && activeMergeViewFile?.can_write === false)"
               @click="void handleConfirmAllSegments()"
             >
-              {{ isMergeWorkbench ? '当前文件全部确认' : '全部确认' }}
+              {{ isMergeWorkbench ? '当前文件全部确认' : '全部确认' }}（{{ confirmableSegmentCount }} 条待确认）
             </button>
             <button
               v-if="isMergeWorkbench"
@@ -10840,7 +10914,7 @@ onBeforeRouteLeave(async () => {
               :disabled="confirmationActionLoading || confirmedSegmentCount === 0 || (isMergeWorkbench && activeMergeViewFile?.can_write === false)"
               @click="void handleCancelAllSegmentConfirmations()"
             >
-              {{ isMergeWorkbench ? '当前文件全部取消' : '全部取消' }}
+              {{ isMergeWorkbench ? '取消当前文件全部确认' : '取消全部确认' }}（{{ confirmedSegmentCount }} 条）
             </button>
             <button
               v-if="isMergeWorkbench"
@@ -11736,7 +11810,10 @@ onBeforeRouteLeave(async () => {
               <option value="merge_view">整个视图</option>
               <option value="current_file" :disabled="!activeWorkbenchFileId">当前文件</option>
             </select>
-            <button class="button workflow-proofreading-actions__button workflow-proofreading-actions__button--primary" type="button" :disabled="!canStartProofreadingGeneration || proofreadingGenerating" @click="openProofreadingGenerateDialog">
+            <button class="button workflow-proofreading-actions__button workflow-proofreading-actions__button--primary" type="button" :disabled="!canStartProofreadingGeneration || proofreadingGenerating"
+              :title="proofreadingGenerationDisabledReason || '配置提示词并调用 LLM 生成校对建议'"
+              :aria-describedby="proofreadingGenerationDisabledReason ? 'workflow-proofreading-generation-disabled-reason' : undefined"
+              @click="openProofreadingGenerateDialog">
               <Bot :size="14" />{{ proofreadingGenerationButtonLabel }}
             </button>
             <button v-if="props.mergeViewId ? mergeProofreadingActive?.can_cancel : proofreadingContext?.can_cancel && ['queued', 'running', 'canceling'].includes(proofreadingContext?.batch_status || '')" class="button workflow-proofreading-actions__button" type="button" @click="void cancelCurrentProofreading()"><X :size="14" />取消校对</button>
@@ -11758,6 +11835,9 @@ onBeforeRouteLeave(async () => {
             <button class="button workflow-proofreading-actions__button" :class="{ 'is-active': proofreadingDiffVisible }" type="button" :aria-pressed="proofreadingDiffVisible" @click="toggleProofreadingRevisionVisible"><Eye :size="14" />显示修订</button>
           </div>
         </div>
+        <p v-if="hasWorkflowProofreading && proofreadingGenerationDisabledReason" id="workflow-proofreading-generation-disabled-reason" class="proofreading-generation-hint" role="status">
+          <Info :size="14" aria-hidden="true" /><span>{{ proofreadingGenerationDisabledReason }}</span>
+        </p>
         <details v-if="props.mergeViewId && mergeProofreadingRuns.length" class="merge-proofreading-tasks" open data-testid="merge-proofreading-tasks">
           <summary>校对与导出任务</summary>
           <section v-for="run in mergeProofreadingRuns.slice(0, 5)" :key="run.id">
@@ -11807,6 +11887,16 @@ onBeforeRouteLeave(async () => {
             </span>
           </div>
           <div class="segment-editor-toolbar__actions">
+            <button class="button button--ghost" type="button" data-testid="workbench-select-page"
+              :disabled="!editorSegments.length || segmentStore.loadingMoreSegments"
+              :aria-pressed="allPageSegmentsSelected"
+              title="选择当前页筛选后显示的全部句段，不包含其他分页"
+              @click="togglePageSegmentSelection">
+              {{ allPageSegmentsSelected ? '取消本页全选' : '全选本页' }}
+            </button>
+            <span v-if="selectedSentenceIds.size" class="hint-text" role="status">已选 {{ selectedSentenceIds.size }} 条</span>
+            <button v-if="selectedSentenceIds.size" class="button button--ghost" type="button"
+              data-testid="workbench-clear-selection" @click="clearSegmentSelection">清空选择</button>
             <button v-if="isAlignmentWorkbench && alignmentRefreshPending" class="button button--ghost" type="button"
               data-testid="alignment-retry-refresh" title="操作已保存，列表尚未刷新；点击只重新读取结果。"
               :disabled="alignmentOperations.busy.value || alignmentAdvancing" @click="void alignmentOperations.retryRefresh()">
@@ -14804,6 +14894,24 @@ onBeforeRouteLeave(async () => {
 </template>
 
 <style scoped>
+.proofreading-generation-hint {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--brand-050);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.proofreading-generation-hint > .lucide {
+  flex-shrink: 0;
+  margin-top: 3px;
+}
+
 .workflow-proofreading-actions {
   display: flex;
   align-items: center;
@@ -15802,6 +15910,15 @@ onBeforeRouteLeave(async () => {
   padding: 7px 6px;
   border-top: 1px solid var(--line-soft);
   border-bottom: 1px solid var(--line-soft);
+}
+
+.workbench-confirm-menu__scope {
+  max-width: 250px;
+  margin: 0;
+  padding: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 1.6;
 }
 
 .workbench-confirm-menu__range-label {

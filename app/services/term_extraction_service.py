@@ -33,8 +33,6 @@ TERM_EXTRACTION_MODEL_OPTIONS = (
     "google/gemini-2.5-pro",
     "google/gemini-2.5-flash",
     "google/gemini-2.5-flash-lite",
-    "openai/gpt-6.2-astra-pro",
-    "openai/gpt-6.2-astra",
     "openai/gpt-6.2-sol-pro",
     "openai/gpt-6.2-sol",
     "openai/gpt-6.1-terra-pro",

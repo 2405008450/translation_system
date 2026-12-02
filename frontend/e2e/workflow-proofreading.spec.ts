@@ -588,6 +588,105 @@ test('翻译校对和独立校对默认选择 Argon，模型选项保持唯一�
 })
 
 
+test('确认菜单输入范围保持打开，校验范围并在提交后关闭', async ({ page }) => {
+  const errors = await mockApi(page)
+  const requests: unknown[] = []
+  await page.route('**/segments/confirmation', route => {
+    requests.push(route.request().postDataJSON())
+    return route.fulfill({ json: { updated_count: 2 } })
+  })
+  await page.goto('/e2e/workflow-proofreading-harness.html?mode=workbench')
+  const menu = page.locator('.workbench-confirm-menu__dropdown')
+  await page.getByTestId('workbench-confirm-menu').click()
+  await page.getByRole('spinbutton', { name: '确认范围起始编号' }).click()
+  await expect(menu).toBeVisible()
+  await page.getByRole('spinbutton', { name: '确认范围起始编号' }).fill('1')
+  const end = page.getByRole('spinbutton', { name: '确认范围结束编号' })
+  await end.fill('3')
+  await page.getByTestId('workbench-confirm-range').click()
+  await expect(menu).toBeVisible()
+  expect(requests).toEqual([])
+  await end.fill('2')
+  await end.press('Tab')
+  await expect(menu).toBeVisible()
+  await page.screenshot({ path: '../logs/workbench-confirm-menu-fixed-20261201.png' })
+  await page.getByTestId('workbench-confirm-range').click()
+  await expect(menu).toBeHidden()
+  expect(requests).toEqual([{ action: 'confirm', range_start: 1, range_end: 2 }])
+  await page.getByTestId('workbench-confirm-menu').click()
+  await page.getByRole('spinbutton', { name: '确认范围起始编号' }).press('Escape')
+  await expect(menu).toBeHidden()
+  await page.getByTestId('workbench-confirm-menu').click()
+  await page.getByText('source.txt', { exact: true }).click()
+  await expect(menu).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('全选本页可切换、显示数量，筛选后清除隐藏选择', async ({ page }) => {
+  const errors = await mockApi(page)
+  await page.goto('/e2e/workflow-proofreading-harness.html?mode=workbench')
+  const selectPage = page.getByTestId('workbench-select-page')
+  await selectPage.click()
+  await expect(selectPage).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('button', { name: '取消选择句段', exact: true })).toHaveCount(2)
+  await expect(page.getByText('已选 2 条', { exact: true })).toBeVisible()
+  await selectPage.click()
+  await expect(page.getByRole('button', { name: '取消选择句段', exact: true })).toHaveCount(0)
+  await selectPage.click()
+  await page.getByRole('button', { name: '取消选择句段', exact: true }).first().click()
+  await expect(selectPage).toHaveAttribute('aria-pressed', 'false')
+  await expect(page.getByText('已选 1 条', { exact: true })).toBeVisible()
+  await page.getByTestId('workbench-clear-selection').click()
+  await expect(page.getByTestId('workbench-clear-selection')).toHaveCount(0)
+  await selectPage.click()
+  await page.route(/\/file-records\/file-1\/segments\?/, route => route.fulfill({ json: {
+    segments: [segments[0]], total_segments: 2, matched_segments: 1, skip: 0, limit: 100,
+  } }))
+  await page.locator('.workbench-stat').first().click()
+  await expect(page.getByRole('button', { name: '取消选择句段', exact: true })).toHaveCount(1)
+  await expect(page.getByText('已选 1 条', { exact: true })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('取消全部确认后立即恢复校对入口，并保留译文', async ({ page }) => {
+  const errors = await mockApi(page, false, { allProofread: true })
+  let confirmed = true
+  let submitted = 0
+  await page.route('**/segments/confirmation', route => {
+    expect(route.request().postDataJSON()).toEqual({ action: 'cancel' })
+    confirmed = false
+    submitted += 1
+    return route.fulfill({ json: { updated_count: 2 } })
+  })
+  await page.route('**/proofreading-baselines', route => route.fulfill({ json: {
+    is_proofreading: false, proofreading_context: { batch_id: 'batch-1', batch_kind: 'workflow_segments',
+      workflow_step_id: 'step-2', workflow_stage: 'proofreading', batch_status: 'ready',
+      can_generate: !confirmed, eligible_segments: confirmed ? 0 : 2 }, items: [],
+  } }))
+  await page.route(/\/file-records\/file-1(?:\?.*)?$/, route => route.fulfill({ json: {
+    id: 'file-1', filename: 'source.txt', total_segments: 2,
+    source_language: 'en-US', target_language: 'fr-FR', can_write: true,
+    segments: segments.map(segment => ({ ...segment, status: confirmed ? 'confirmed' : 'none', workflow_step_id: 'step-2' })),
+    status_stats: { total: 2, confirmed: confirmed ? 2 : 0, none: confirmed ? 0 : 2, exact: 0, fuzzy: 0 },
+    workflow_steps: workflow, workflow_progress: [],
+  } }))
+  await page.route(/\/file-records\/file-1\/segments\?/, route => route.fulfill({ json: {
+    segments: segments.map(segment => ({ ...segment, status: confirmed ? 'confirmed' : 'none', workflow_step_id: 'step-2' })),
+    total_segments: 2, matched_segments: 2, skip: 0, limit: 100,
+    status_stats: { total: 2, confirmed: confirmed ? 2 : 0, none: confirmed ? 0 : 2, exact: 0, fuzzy: 0 },
+  } }))
+  await page.goto('/e2e/workflow-proofreading-harness.html?mode=workbench')
+  const generate = page.getByRole('button', { name: '开始 LLM 校对', exact: true })
+  await expect(generate).toBeDisabled()
+  await page.getByTestId('workbench-confirm-menu').click()
+  await page.getByTestId('workbench-cancel-all-confirmations').click()
+  await page.getByRole('button', { name: '取消全部确认', exact: true }).click()
+  await expect(generate).toBeEnabled()
+  expect(submitted).toBe(1)
+  await expect(page.locator('.segment-row__cell--target').first()).toContainText('Traduction 0')
+  expect(errors).toEqual([])
+})
+
 test('保护开关使用版本校验，保留人工编辑并提供筛选', async ({ page }) => {
   const errors = await mockApi(page)
   await page.goto('/e2e/workflow-proofreading-harness.html?mode=workbench')
