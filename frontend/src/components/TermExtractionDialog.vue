@@ -17,7 +17,7 @@ import { useRouter } from 'vue-router'
 import { http } from '../api/http'
 import { pushToast } from '../composables/useToast'
 import { defaultLLMModelId, getLLMModelLabel, llmModelOptions } from '../constants/llm'
-import { formatLanguagePair } from '../constants/languages'
+import { formatLanguagePair, normalizeLanguageCode } from '../constants/languages'
 import { sortModelsForTermExtraction } from '../utils/llmModelSorting'
 import type {
   ExtractedTermDraft,
@@ -32,6 +32,7 @@ interface ProjectFileItem {
   id: string
   filename: string
   can_write?: boolean
+  is_edit_locked?: boolean
   total_segments: number
   source_language: string | null
   target_language: string | null
@@ -59,7 +60,7 @@ interface VersionOption {
 
 const props = defineProps<{
   open: boolean
-  file: ProjectFileItem | null
+  files: ProjectFileItem[]
   projectSourceLanguage: string | null
   projectTargetLanguage: string | null
 }>()
@@ -82,6 +83,7 @@ const extractionSummary = ref('')
 const checkingConflicts = ref(false)
 const saving = ref(false)
 const creatingBase = ref(false)
+const busy = computed(() => extracting.value || saving.value || downloading.value || creatingBase.value)
 
 const termBases = ref<TermBase[]>([])
 const selectedTermBaseId = ref('')
@@ -98,8 +100,24 @@ const newBaseName = ref('')
 const createNewTermBaseSelected = ref(false)
 const ensuredWritableTermBaseIds = ref<string[]>([])
 
-const sourceLanguage = computed(() => props.file?.source_language || props.projectSourceLanguage || '')
-const targetLanguage = computed(() => props.file?.target_language || props.projectTargetLanguage || '')
+const isBatch = computed(() => props.files.length > 1)
+// 提取使用全部所选文件，入库沿用可写任务的术语库绑定。
+const file = computed(() => (
+  props.files.find((item) => item.can_write !== false && !item.is_edit_locked) ?? props.files[0]
+))
+const additionalFileIds = computed(() => props.files.filter((item) => item.id !== file.value?.id).map((item) => item.id))
+const totalSegments = computed(() => props.files.reduce((total, item) => total + item.total_segments, 0))
+const fileLabel = computed(() => isBatch.value
+  ? t('projectDetail.termExtraction.fileCount', { count: props.files.length })
+  : file.value?.filename || '')
+const dialogDescription = computed(() => {
+  if (isBatch.value) {
+    return t('projectDetail.termExtraction.batchDescription', { count: props.files.length })
+  }
+  return file.value ? t('projectDetail.termExtraction.dialogDescription', { name: file.value.filename }) : ''
+})
+const sourceLanguage = computed(() => normalizeLanguageCode(file.value?.source_language || props.projectSourceLanguage) || '')
+const targetLanguage = computed(() => normalizeLanguageCode(file.value?.target_language || props.projectTargetLanguage) || '')
 const languagePairLabel = computed(() => (
   sourceLanguage.value && targetLanguage.value
     ? formatLanguagePair(sourceLanguage.value, targetLanguage.value)
@@ -165,12 +183,12 @@ const compareResults = computed(() => (
 ))
 const selectedModelSummary = computed(() => selectedModels.value.map(getModelLabel).join(' / '))
 const canExtract = computed(() => Boolean(
-  props.file
+  file.value
   && sourceLanguage.value
   && targetLanguage.value
   && selectedModels.value.length > 0
   && selectedModels.value.length <= 2
-  && !extracting.value,
+  && !busy.value,
 ))
 const canCreateTermBaseForSave = computed(() => Boolean(
   showCreateTermBaseFields.value
@@ -179,14 +197,13 @@ const canCreateTermBaseForSave = computed(() => Boolean(
   && newBaseName.value.trim()
 ))
 const canSave = computed(() => Boolean(
-  props.file
-  && props.file.can_write !== false
+  file.value
+  && file.value.can_write !== false
+  && (!isBatch.value || !file.value.is_edit_locked)
   && (selectedTermBaseId.value || canCreateTermBaseForSave.value)
   && drafts.value.length > 0
   && saveableCount.value > 0
-  && !saving.value
-  && !extracting.value
-  && !creatingBase.value
+  && !busy.value
 ))
 
 function getErrorMessage(error: unknown, fallback: string) {
@@ -210,8 +227,8 @@ function resetState() {
   saveResult.value = null
   createNewTermBaseSelected.value = false
   ensuredWritableTermBaseIds.value = []
-  selectedTermBaseId.value = props.file?.term_base_id || props.file?.term_base_write_ids?.[0] || ''
-  newBaseName.value = props.file ? `${props.file.filename} 术语` : ''
+  selectedTermBaseId.value = file.value?.term_base_id || file.value?.term_base_write_ids?.[0] || ''
+  newBaseName.value = file.value ? `${fileLabel.value} 术语` : ''
 }
 
 function uniqueIds(ids: Array<string | null | undefined>) {
@@ -220,21 +237,21 @@ function uniqueIds(ids: Array<string | null | undefined>) {
 
 function isTermBaseWritable(termBaseId: string) {
   return [
-    ...(props.file?.term_base_write_ids || []),
+    ...(file.value?.term_base_write_ids || []),
     ...ensuredWritableTermBaseIds.value,
   ].includes(termBaseId)
 }
 
 function isTermBaseEnabled(termBaseId: string) {
-  return props.file?.term_base_id === termBaseId || (props.file?.term_base_ids || []).includes(termBaseId)
+  return file.value?.term_base_id === termBaseId || (file.value?.term_base_ids || []).includes(termBaseId)
 }
 
 function resolveInitialTermBaseId() {
   const candidates = uniqueIds([
     selectedTermBaseId.value,
-    props.file?.term_base_id,
-    ...(props.file?.term_base_write_ids || []),
-    ...(props.file?.term_base_ids || []),
+    file.value?.term_base_id,
+    ...(file.value?.term_base_write_ids || []),
+    ...(file.value?.term_base_ids || []),
   ])
   return candidates.find((candidate) => (
     availableTermBases.value.some((termBase) => termBase.id === candidate)
@@ -250,25 +267,25 @@ function syncSelectedTermBaseAfterLoad() {
 }
 
 async function ensureTermBaseWritable(termBaseId: string) {
-  if (!props.file || !termBaseId || (isTermBaseEnabled(termBaseId) && isTermBaseWritable(termBaseId))) {
+  if (!file.value || !termBaseId || (isTermBaseEnabled(termBaseId) && isTermBaseWritable(termBaseId))) {
     return true
   }
   const enabledIds = uniqueIds([
     termBaseId,
-    ...(props.file.term_base_ids || []),
-    props.file.term_base_id,
-    ...(props.file.term_base_write_ids || []),
+    ...(file.value.term_base_ids || []),
+    file.value.term_base_id,
+    ...(file.value.term_base_write_ids || []),
     ...ensuredWritableTermBaseIds.value,
   ])
   const writableIds = uniqueIds([
     termBaseId,
-    ...(props.file.term_base_write_ids || []),
+    ...(file.value.term_base_write_ids || []),
     ...ensuredWritableTermBaseIds.value,
   ])
-  const qaIds = uniqueIds(props.file.qa_term_base_ids || [])
+  const qaIds = uniqueIds(file.value.qa_term_base_ids || [])
     .filter((id) => enabledIds.includes(id))
   try {
-    await http.patch(`/file-records/${props.file.id}/bindings`, {
+    await http.patch(`/file-records/${file.value.id}/bindings`, {
       term_base_ids: enabledIds,
       term_base_write_ids: writableIds,
       qa_term_base_ids: qaIds,
@@ -391,7 +408,7 @@ async function loadTermBases() {
 }
 
 async function runExtraction() {
-  if (!props.file || !canExtract.value) {
+  if (!file.value || !canExtract.value) {
     return
   }
 
@@ -401,25 +418,34 @@ async function runExtraction() {
   extractionSummary.value = ''
   try {
     const { data } = await http.post<TermExtractionResult>(
-      `/file-records/${props.file.id}/term-extraction`,
+      `/file-records/${file.value.id}/term-extraction`,
       {
         mode: extractionMode.value,
         term_base_id: selectedTermBaseId.value || null,
         max_terms: 150,
         models: selectedModels.value,
         extraction_prompt: extractionPrompt.value.trim(),
+        additional_file_record_ids: additionalFileIds.value,
       },
     )
     applyDefaultVersion(data)
-    extractionSummary.value = extractionMode.value === 'bilingual_names'
-      ? `已扫描 ${data.scanned_segments || 0} 个双语句段，跳过 ${data.skipped_segments || 0} 个空缺句段。${data.truncated ? '结果已截断至条数上限。' : ''}`
-      : ''
+    const summary = []
+    if (extractionMode.value === 'bilingual_names') {
+      summary.push(`已扫描 ${data.scanned_segments || 0} 个双语句段，跳过 ${data.skipped_segments || 0} 个空缺句段。`)
+    }
+    if (data.skipped_files?.length) {
+      summary.push(t('projectDetail.termExtraction.skippedFiles', { names: data.skipped_files.join('、') }))
+    }
+    if (data.truncated) {
+      summary.push('结果已截断至条数上限。')
+    }
+    extractionSummary.value = summary.join(' ')
     if (data.errors && data.errors.length > 0) {
       errorMessage.value = data.errors
         .map((item) => `${getModelLabel(item.model)}：${item.message}`)
         .join('\n')
     }
-    if (drafts.value.length === 0) {
+    if (drafts.value.length === 0 && !errorMessage.value) {
       errorMessage.value = t('projectDetail.termExtraction.emptyResult')
     }
   } catch (error) {
@@ -492,7 +518,7 @@ async function createTermBaseForCurrentSelection(options: { showToast?: boolean 
   try {
     const { data } = await http.post<TermBase>('/term-bases', {
       name,
-      description: props.file ? `从文件“${props.file.filename}”提取生成` : '',
+      description: isBatch.value ? `从${fileLabel.value}提取生成` : `从文件“${file.value?.filename || ''}”提取生成`,
       source_language: sourceLanguage.value,
       target_language: targetLanguage.value,
     })
@@ -547,7 +573,7 @@ function addEmptyDraft() {
 }
 
 async function saveTerms() {
-  if (!props.file || saving.value || extracting.value || saveableCount.value === 0) {
+  if (!file.value || !canSave.value) {
     return
   }
 
@@ -569,7 +595,7 @@ async function saveTerms() {
       return
     }
     const { data } = await http.post<TermBatchSaveResult>(
-      `/file-records/${props.file.id}/term-extraction/save`,
+      `/file-records/${file.value.id}/term-extraction/save`,
       {
         term_base_id: targetTermBaseId,
         entries: drafts.value.map((draft) => ({
@@ -600,19 +626,22 @@ async function saveTerms() {
 }
 
 async function downloadTerms() {
-  if (!props.file || downloading.value) return
+  if (!file.value || busy.value) return
   const entries = drafts.value.filter(row => row.source_text.trim() && row.target_text.trim())
   if (!entries.length) return
   downloading.value = true
   try {
-    const { data } = await http.post(`/file-records/${props.file.id}/term-extraction/export-xlsx`,
-      { entries: entries.map(row => ({ source_text: row.source_text, target_text: row.target_text,
-        segment_ids: row.segment_ids || [], inconsistent_translation: row.inconsistent_translation || false })) },
+    const { data } = await http.post(`/file-records/${file.value.id}/term-extraction/export-xlsx`,
+      {
+        additional_file_record_ids: additionalFileIds.value,
+        entries: entries.map(row => ({ source_text: row.source_text, target_text: row.target_text,
+          segment_ids: row.segment_ids || [], inconsistent_translation: row.inconsistent_translation || false })),
+      },
       { responseType: 'blob' })
     const url = URL.createObjectURL(data)
     const link = document.createElement('a')
     link.href = url
-    link.download = `${props.file.filename}_双语专名表.xlsx`
+    link.download = `${isBatch.value ? '批量' : file.value.filename}_双语专名表.xlsx`
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   } catch {
@@ -622,8 +651,14 @@ async function downloadTerms() {
   }
 }
 
+function closeDialog() {
+  if (!busy.value) {
+    emit('close')
+  }
+}
+
 function openTermBase() {
-  if (!selectedTermBaseId.value) {
+  if (busy.value || !selectedTermBaseId.value) {
     return
   }
   void router.push({ name: 'term-base-edit', params: { id: selectedTermBaseId.value } })
@@ -663,16 +698,16 @@ watch(selectedTermBaseId, async (next, previous) => {
   <Modal
     :open="open"
     :title="t('projectDetail.termExtraction.dialogTitle')"
-    :description="file ? t('projectDetail.termExtraction.dialogDescription', { name: file.filename }) : ''"
+    :description="dialogDescription"
     width="min(1080px, calc(100vw - 32px))"
-    :close-on-overlay="!extracting && !saving"
-    :close-on-esc="!extracting && !saving"
-    @close="emit('close')"
+    :close-on-overlay="!busy"
+    :close-on-esc="!busy"
+    @close="closeDialog"
   >
     <div class="term-extract">
       <div class="term-extract__summary">
         <span class="tag">{{ languagePairLabel }}</span>
-        <span class="tag">{{ t('projectDetail.termExtraction.segmentCount', { count: file?.total_segments || 0 }) }}</span>
+        <span class="tag">{{ t('projectDetail.termExtraction.segmentCount', { count: totalSegments }) }}</span>
         <span v-if="selectedModelSummary" class="tag">{{ selectedModelSummary }}</span>
         <span v-if="selectedVersion" class="tag">{{ selectedVersion.label }}</span>
         <span class="tag">{{ t('projectDetail.termExtraction.termCount', { count: drafts.length }) }}</span>
@@ -968,6 +1003,9 @@ watch(selectedTermBaseId, async (next, previous) => {
       <p v-if="selectedTermBase" class="hint-text">
         {{ t('projectDetail.termExtraction.saveHint', { name: selectedTermBase.name, count: saveableCount }) }}
       </p>
+      <p v-if="isBatch && file && canSave && (!isTermBaseEnabled(selectedTermBaseId) || !isTermBaseWritable(selectedTermBaseId))" class="hint-text">
+        {{ t('projectDetail.termExtraction.batchBindingHint', { name: file.filename }) }}
+      </p>
       <p v-if="saveResult" class="form-message">
         {{ t('projectDetail.termExtraction.saveResult', {
           created: saveResult.created_count,
@@ -981,13 +1019,13 @@ watch(selectedTermBaseId, async (next, previous) => {
 
     <template #footer>
       <div class="term-extract__footer">
-        <button class="button" type="button" :disabled="extracting || saving || downloading || !drafts.some(row => row.source_text.trim() && row.target_text.trim())" @click="downloadTerms">
+        <button class="button" type="button" :disabled="busy || !drafts.some(row => row.source_text.trim() && row.target_text.trim())" @click="downloadTerms">
           {{ downloading ? '下载中…' : '下载 Excel' }}
         </button>
-        <button class="button" type="button" :disabled="extracting || saving" @click="emit('close')">
+        <button class="button" type="button" :disabled="busy" @click="closeDialog">
           {{ t('common.actions.cancel') }}
         </button>
-        <button class="button" type="button" :disabled="!selectedTermBaseId" @click="openTermBase">
+        <button class="button" type="button" :disabled="busy || !selectedTermBaseId" @click="openTermBase">
           <ExternalLink :size="14" />
           {{ t('projectDetail.termExtraction.openBase') }}
         </button>

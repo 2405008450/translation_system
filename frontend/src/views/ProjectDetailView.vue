@@ -541,6 +541,7 @@ const showUploadModal = ref(false)
 const showPreTranslateDialog = ref(false)
 const showIssueDialog = ref(false)
 const showTermExtractionDialog = ref(false)
+const termExtractionFiles = ref<ProjectFileItem[]>([])
 const showAssignmentDialog = ref(false)
 const showMergeViewDialog = ref(false)
 const showTMImportDialog = ref(false)
@@ -1393,15 +1394,6 @@ const statisticsFileMatchAnalysisBlocks = computed<DocumentFileMatchAnalysisBloc
     })
     .filter((row): row is DocumentFileMatchAnalysisBlock => Boolean(row && row.rows.length > 0))
 ))
-const selectedTermExtractionFile = computed<ProjectFileItem | null>(() => (
-  selectedProjectFiles.value.length === 1 ? selectedProjectFiles.value[0] : null
-))
-const selectedTermExtractionSourceLanguage = computed(() => (
-  selectedTermExtractionFile.value?.source_language || project.value?.source_language || ''
-))
-const selectedTermExtractionTargetLanguage = computed(() => (
-  selectedTermExtractionFile.value?.target_language || project.value?.target_language || ''
-))
 const canOpenPreTranslate = computed(() => (
   selectedFileIds.value.size > 0
   && !hasSelectedLockedFile.value
@@ -1421,17 +1413,22 @@ const canAssignSelectedFile = computed(() => (
   && Boolean(project.value)
 ))
 const termExtractionButtonTitle = computed(() => {
-  if (selectedFileIds.value.size === 0) {
+  const files = selectedProjectFiles.value
+  if (files.length === 0) {
     return t('projectDetail.termExtraction.selectFileFirst')
   }
-  if (selectedFileIds.value.size > 1) {
-    return t('projectDetail.termExtraction.selectOneFile')
-  }
-  if (!selectedTermExtractionFile.value || Number(selectedTermExtractionFile.value.total_segments || 0) <= 0) {
+  if (!files.some((file) => file.total_segments > 0)) {
     return t('projectDetail.termExtraction.noSegments')
   }
-  if (!selectedTermExtractionSourceLanguage.value || !selectedTermExtractionTargetLanguage.value) {
+  const pairs = files.map((file) => canonicalizeLanguagePair(
+    file.source_language || project.value?.source_language,
+    file.target_language || project.value?.target_language,
+  ))
+  if (pairs.some((pair) => !pair)) {
     return t('projectDetail.termExtraction.languageMissing')
+  }
+  if (pairs.some((pair) => pair?.source !== pairs[0]?.source || pair?.target !== pairs[0]?.target)) {
+    return t('projectDetail.termExtraction.sameLanguagePair')
   }
   return ''
 })
@@ -1512,12 +1509,7 @@ const canCreateEnglishVariantCopy = computed(() => (
   && !authStore.isExternalTranslator
   && !englishVariantCopyDisabledReason.value
 ))
-const canOpenTermExtraction = computed(() => (
-  Boolean(selectedTermExtractionFile.value)
-  && Number(selectedTermExtractionFile.value?.total_segments || 0) > 0
-  && Boolean(selectedTermExtractionSourceLanguage.value)
-  && Boolean(selectedTermExtractionTargetLanguage.value)
-))
+const canOpenTermExtraction = computed(() => !termExtractionButtonTitle.value)
 const canOpenProjectExportMenu = computed(() => (
   selectedProjectFiles.value.length > 0
   && !exportingFileId.value
@@ -2783,6 +2775,7 @@ function openTermExtractionDialog() {
     return
   }
   termExtractionNeedsReload.value = false
+  termExtractionFiles.value = [...selectedProjectFiles.value]
   showTermExtractionDialog.value = true
 }
 
@@ -9185,7 +9178,7 @@ onBeforeUnmount(() => {
     />
     <TermExtractionDialog
       :open="showTermExtractionDialog"
-      :file="selectedTermExtractionFile"
+      :files="termExtractionFiles"
       :project-source-language="project?.source_language ?? null"
       :project-target-language="project?.target_language ?? null"
       @close="closeTermExtractionDialog"

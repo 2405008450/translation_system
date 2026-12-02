@@ -354,6 +354,7 @@ async def extract_terms_from_segments(
     extraction_prompt: str = "",
     settings: Settings | None = None,
     mode: str = "source_suggested",
+    scan_all_chunks: bool = False,
 ) -> TermExtractionResult:
     config = settings or get_settings()
     if mode == "bilingual_names":
@@ -370,17 +371,21 @@ async def extract_terms_from_segments(
     attempts = _build_model_attempts(selected_model, config)
     provider = attempts[0].provider
     resolved_model = selected_model
+    truncated = False
 
     for chunk in chunks:
         remaining_limit = safe_max_terms - len(extracted_terms)
-        if remaining_limit <= 0:
+        if remaining_limit <= 0 and not scan_all_chunks:
             break
+        chunk_term_limit = TERM_EXTRACTION_CHUNK_MAX_TERMS if scan_all_chunks else min(
+            TERM_EXTRACTION_CHUNK_MAX_TERMS, remaining_limit,
+        )
 
         messages = _build_term_extraction_messages(
             chunk_texts=chunk,
             source_language=source_language,
             target_language=target_language,
-            max_terms=min(TERM_EXTRACTION_CHUNK_MAX_TERMS, remaining_limit),
+            max_terms=chunk_term_limit,
             extraction_prompt=extraction_prompt,
         )
         try:
@@ -397,17 +402,20 @@ async def extract_terms_from_segments(
         provider = completion.provider
         resolved_model = completion.model
         raw_terms = _parse_term_json(completion.content)
-        extracted_terms.extend(_filter_terms(
+        chunk_terms = _filter_terms(
             raw_terms=raw_terms,
-            source_texts=source_texts,
+            source_texts=chunk if scan_all_chunks else source_texts,
             existing_keys=seen_keys,
-            remaining_limit=remaining_limit,
-        ))
+            remaining_limit=chunk_term_limit if scan_all_chunks else remaining_limit,
+        )
+        truncated = truncated or len(chunk_terms) > remaining_limit
+        extracted_terms.extend(chunk_terms[:remaining_limit])
 
     return TermExtractionResult(
         terms=extracted_terms,
         provider=provider,
         model=resolved_model,
+        truncated=truncated,
     )
 
 

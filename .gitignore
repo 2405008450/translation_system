@@ -60,6 +60,7 @@ tests/*
 !tests/test_merge_proofreading.py
 !tests/test_deploy_proxy.py
 !tests/test_math_placeholder_export.py
+!tests/test_term_extraction_batch.py
 记忆库下载/
 术语库下载/
 tools/yicat_cookies.json

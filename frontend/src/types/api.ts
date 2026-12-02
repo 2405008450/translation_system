@@ -1540,6 +1540,7 @@ export interface TermExtractionModelError {
 }
 
 export interface TermExtractionResult {
+  skipped_files?: string[]
   scanned_segments?: number
   skipped_segments?: number
   truncated?: boolean

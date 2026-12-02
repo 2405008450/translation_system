@@ -2004,7 +2004,11 @@ class LLMTranslateRequest(BaseModel):
     glossary_base_ids: list[UUID] | None = None
 
 
-class TermExtractionRequest(BaseModel):
+class TermExtractionFileScope(BaseModel):
+    additional_file_record_ids: list[UUID] = Field(default_factory=list)
+
+
+class TermExtractionRequest(TermExtractionFileScope):
     mode: Literal["source_suggested", "bilingual_names"] = "source_suggested"
     term_base_id: UUID | None = None
     max_terms: int = Field(default=150, ge=1, le=300)
@@ -17904,6 +17908,31 @@ def _serialize_term_extraction_items(
     ]
 
 
+def _resolve_term_extraction_file_scope(
+    db: Session,
+    file_record_id: UUID,
+    additional_file_record_ids: list[UUID],
+    current_user: User,
+) -> tuple[list[FileRecord], tuple[str, str]]:
+    file_record = get_file_record_model(db, file_record_id)
+    if not file_record:
+        raise HTTPException(status_code=404, detail="文档不存在。")
+    _require_file_record_read_access(file_record, current_user)
+    language_pair = _resolve_file_record_language_pair(file_record)
+    files = [file_record]
+    for other_id in dict.fromkeys(additional_file_record_ids):
+        if other_id == file_record_id:
+            continue
+        other_file = get_file_record_model(db, other_id)
+        if not other_file or not file_record.project_id or other_file.project_id != file_record.project_id:
+            raise HTTPException(status_code=404, detail="所选文档不存在或不属于当前项目。")
+        _require_file_record_read_access(other_file, current_user)
+        if _resolve_file_record_language_pair(other_file) != language_pair:
+            raise HTTPException(status_code=400, detail="请勾选语言对相同的文件提取术语。")
+        files.append(other_file)
+    return files, language_pair
+
+
 @router.post("/file-records/{file_record_id}/term-extraction")
 async def extract_file_record_terms(
     file_record_id: UUID,
@@ -17911,36 +17940,43 @@ async def extract_file_record_terms(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    file_record = get_file_record_model(db, file_record_id)
-    if not file_record:
-        raise HTTPException(status_code=404, detail="文档不存在。")
-
-    _require_file_record_read_access(file_record, current_user)
-    source_language, target_language = _resolve_file_record_language_pair(file_record)
     body = payload or TermExtractionRequest()
+    files, (source_language, target_language) = _resolve_term_extraction_file_scope(
+        db, file_record_id, body.additional_file_record_ids, current_user,
+    )
+    file_record = files[0]
+    is_batch = len(files) > 1
     selected_models = _normalize_term_extraction_models(body.models)
 
-    term_base = None
-    target_term_base_id = body.term_base_id or file_record.term_base_id
+    target_term_base_id = body.term_base_id if is_batch else body.term_base_id or file_record.term_base_id
     if target_term_base_id is not None:
         term_base = db.query(TermBase).filter(TermBase.id == target_term_base_id).first()
         if not term_base:
             raise HTTPException(status_code=404, detail="术语库不存在。")
         _ensure_resource_language_pair_matches(term_base, source_language, target_language, "术语库")
 
-    visible_ids = {row.id for row in _apply_segment_assignment_visibility_filter(
-        db, db.query(Segment.id).filter(Segment.file_record_id == file_record_id), file_record, current_user,
-    ).all()}
-    segments = [segment for segment in list_segments_for_file_record(db, file_record_id) if segment.id in visible_ids]
+    segments = []
+    skipped_files = []
+    primary_segment_count = 0
+    for file in files:
+        query = db.query(Segment.id, Segment.source_text, Segment.target_text).filter(Segment.file_record_id == file.id)
+        rows = _apply_segment_assignment_visibility_filter(db, query, file, current_user).order_by(
+            *get_segment_ordering_for_file_record(file),
+        ).all()
+        segments.extend(rows)
+        if file.id == file_record_id:
+            primary_segment_count = len(rows)
+        if not rows:
+            skipped_files.append(file.filename)
     if not segments:
-        raise HTTPException(status_code=400, detail="当前文件没有可用于术语提取的已解析句段。")
+        detail = "所选文件没有可用于术语提取的已解析句段。" if is_batch else "当前文件没有可用于术语提取的已解析句段。"
+        raise HTTPException(status_code=400, detail=detail)
 
     # 捕获响应所需的纯数据，并在 LLM 调用前释放请求级连接：
     # 术语提取需要多次调用 LLM（可能耗时数十秒），期间不应一直占用连接池连接。
     file_record_id_value = file_record.id
     file_record_filename = file_record.filename
     file_record_term_base_id = file_record.term_base_id
-    total_segments = len(segments)
     db.close()
 
     extractions = []
@@ -17955,6 +17991,7 @@ async def extract_file_record_terms(
                 model=model,
                 extraction_prompt=body.extraction_prompt,
                 mode=body.mode,
+                scan_all_chunks=is_batch,
             ))
         except LLMConfigurationError as exc:
             extraction_errors.append({"model": model, "message": str(exc), "status_code": 400})
@@ -18004,7 +18041,7 @@ async def extract_file_record_terms(
             "id": str(file_record_id_value),
             "filename": file_record_filename,
             "term_base_id": str(file_record_term_base_id) if file_record_term_base_id else None,
-            "total_segments": total_segments,
+            "total_segments": primary_segment_count,
         },
         "term_base_id": str(target_term_base_id) if target_term_base_id else None,
         "source_language": source_language,
@@ -18012,6 +18049,7 @@ async def extract_file_record_terms(
         "provider": primary_result["provider"],
         "model": primary_result["model"],
         "mode": body.mode,
+        **({"skipped_files": skipped_files} if is_batch else {}),
         "scanned_segments": extractions[0].scanned_segments,
         "skipped_segments": extractions[0].skipped_segments,
         "truncated": any(result.truncated for result in extractions) or len({(term.source_normalized, term.target_text if body.mode == "bilingual_names" else "") for result in extractions for term in result.terms}) > body.max_terms,
@@ -18034,7 +18072,7 @@ class TermExtractionExportEntry(BaseModel):
     inconsistent_translation: bool = False
 
 
-class TermExtractionExportRequest(BaseModel):
+class TermExtractionExportRequest(TermExtractionFileScope):
     entries: list[TermExtractionExportEntry] = Field(min_length=1, max_length=300)
 
 
@@ -18043,15 +18081,18 @@ def export_file_record_terms(
     file_record_id: UUID, payload: TermExtractionExportRequest,
     db: Session = Depends(get_db), current_user: User = Depends(get_current_user),
 ):
-    file = get_file_record_model(db, file_record_id)
-    if not file:
-        raise HTTPException(status_code=404, detail="文档不存在。")
-    _require_file_record_read_access(file, current_user)
-    source_language, target_language = _resolve_file_record_language_pair(file)
-    visible = {row.id for row in _apply_segment_assignment_visibility_filter(
-        db, db.query(Segment.id).filter(Segment.file_record_id == file_record_id), file, current_user,
-    ).all()}
-    if any(sid not in visible for entry in payload.entries for sid in entry.segment_ids):
+    files, (source_language, target_language) = _resolve_term_extraction_file_scope(
+        db, file_record_id, payload.additional_file_record_ids, current_user,
+    )
+    is_batch = len(files) > 1
+    requested_ids = {sid for entry in payload.entries for sid in entry.segment_ids}
+    source_files = {}
+    if requested_ids:
+        for file in files:
+            query = db.query(Segment.id).filter(Segment.file_record_id == file.id)
+            visible = _apply_segment_assignment_visibility_filter(db, query, file, current_user)
+            source_files.update((row.id, file.filename) for row in visible.all() if row.id in requested_ids)
+    if requested_ids - source_files.keys():
         raise HTTPException(status_code=403, detail="无权导出所选来源句段。")
     # 显式使用字符串单元格，避免 Excel 执行公式。
     from io import BytesIO
@@ -18059,20 +18100,27 @@ def export_file_record_terms(
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "双语专名表"
-    sheet.append(["原文专名", "文中译法", "源语言", "目标语言", "来源句段", "备注"])
+    headers = ["原文专名", "文中译法", "源语言", "目标语言", "来源句段", "备注"]
+    if is_batch:
+        headers.append("来源文件")
+    sheet.append(headers)
     for entry in payload.entries:
-        sheet.append([entry.source_text, entry.target_text, source_language, target_language,
-                      ", ".join(map(str, entry.segment_ids)), "译法不一致" if entry.inconsistent_translation else ""])
+        values = [entry.source_text, entry.target_text, source_language, target_language,
+                  ", ".join(map(str, entry.segment_ids)), "译法不一致" if entry.inconsistent_translation else ""]
+        if is_batch:
+            values.append(", ".join(dict.fromkeys(source_files[sid] for sid in entry.segment_ids)))
+        sheet.append(values)
         for cell in sheet[sheet.max_row]:
             cell.data_type = "s"
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
-    for column in "ABCDEF":
+    for column in "ABCDEFG"[:len(headers)]:
         sheet.column_dimensions[column].width = 36
     buffer = BytesIO()
     workbook.save(buffer)
     workbook.close()
-    return build_xlsx_download_response(f"{file.filename}_双语专名表.xlsx", buffer.getvalue())
+    filename = "批量" if is_batch else files[0].filename
+    return build_xlsx_download_response(f"{filename}_双语专名表.xlsx", buffer.getvalue())
 
 
 @router.post("/file-records/{file_record_id}/term-extraction/save")
