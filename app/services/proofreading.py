@@ -42,6 +42,7 @@ from app.models import (
     ProofreadingSegmentBaseline,
     Segment,
     SegmentRevision,
+    TermEntry,
     TranslationReviewReport,
     TranslationReviewReportItem,
     User,
@@ -50,6 +51,7 @@ from app.services.analytics_service import count_source_words, record_translatio
 from app.services.document_storage import save_source_file
 from app.services.file_record_service import load_file_record_source, sync_file_record_status
 from app.services.glossary_matcher import build_glossary_matches_by_text
+from app.services.term_matcher import find_non_overlapping_term_text_matches
 from app.services.language_pairs import LANGUAGE_LABELS, normalize_language_code, require_language_pair
 from app.services.llm_service import (
     LINE_BREAK_VALIDATION_ERROR_MESSAGE,
@@ -613,6 +615,7 @@ def _pack_groups(groups: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         item_chars = (
             len(group["source_text"])
             + sum(len(value) for value in group["variants"])
+            + len(json.dumps(group.get("term_references", []), ensure_ascii=False))
             + len(json.dumps(group.get("glossary_references", []), ensure_ascii=False))
             + len(json.dumps(group.get("tm_reference", {}), ensure_ascii=False))
             + len(json.dumps(group.get("readonly_context", []), ensure_ascii=False))
@@ -629,11 +632,7 @@ def _pack_groups(groups: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     return batches
 
 
-def _parse_uuid_list(raw_value: str | None) -> list[UUID]:
-    try:
-        values = json.loads(raw_value or "[]")
-    except (TypeError, ValueError):
-        return []
+def _parse_uuid_values(values: list[Any] | None) -> list[UUID]:
     result: list[UUID] = []
     for value in values if isinstance(values, list) else []:
         try:
@@ -643,6 +642,79 @@ def _parse_uuid_list(raw_value: str | None) -> list[UUID]:
     return list(dict.fromkeys(result))
 
 
+def _parse_uuid_list(raw_value: str | None) -> list[UUID]:
+    try:
+        values = json.loads(raw_value or "[]")
+    except (TypeError, ValueError):
+        return []
+    return _parse_uuid_values(values)
+
+
+def _build_term_matches_by_text(
+    db: Session,
+    source_texts: list[str],
+    term_base_ids: list[UUID],
+    *,
+    source_language: str,
+    target_language: str,
+    max_matches_per_segment: int = 12,
+) -> dict[str, list[dict[str, str]]]:
+    unique_source_texts = [text for text in dict.fromkeys(source_texts) if normalize_text(text)]
+    normalized_base_ids = list(dict.fromkeys(term_base_ids))
+    if not unique_source_texts or not normalized_base_ids:
+        return {}
+    query = db.query(TermEntry).filter(TermEntry.term_base_id.in_(normalized_base_ids))
+    if source_language:
+        query = query.filter(TermEntry.source_language == source_language)
+    if target_language:
+        query = query.filter(TermEntry.target_language == target_language)
+    entries = query.all()
+    if not entries:
+        return {}
+    priority_by_base_id = {base_id: index for index, base_id in enumerate(normalized_base_ids)}
+    prepared: list[TermEntry] = []
+    seen_keys: set[tuple[UUID, str]] = set()
+    for entry in sorted(
+        entries,
+        key=lambda item: (
+            priority_by_base_id.get(item.term_base_id, len(priority_by_base_id)),
+            -len(normalize_text(item.source_text)),
+        ),
+    ):
+        source_text = normalize_text(entry.source_text)
+        target_text = normalize_text(entry.target_text)
+        if not source_text or not target_text:
+            continue
+        key = (entry.term_base_id, source_text.lower())
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        prepared.append(entry)
+    result: dict[str, list[dict[str, str]]] = {}
+    for source_text in unique_source_texts:
+        matched = find_non_overlapping_term_text_matches(
+            source_text,
+            prepared,
+            lambda item: item.source_text,
+            case_sensitive=False,
+        )
+        deduped: list[dict[str, str]] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        for hit in matched:
+            src = normalize_text(hit.item.source_text)
+            tgt = normalize_text(hit.item.target_text)
+            pair = (src.lower(), tgt)
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            deduped.append({"source_text": src, "target_text": tgt})
+            if len(deduped) >= max_matches_per_segment:
+                break
+        if deduped:
+            result[source_text] = deduped
+    return result
+
+
 def _attach_reference_context(
     db: Session,
     file_record: FileRecord,
@@ -650,9 +722,31 @@ def _attach_reference_context(
     *,
     source_language: str,
     target_language: str,
+    term_base_ids_override: list[UUID] | None = None,
+    glossary_base_ids_override: list[UUID] | None = None,
 ) -> None:
     source_texts = [group["source_text"] for group in groups]
-    glossary_ids = _parse_uuid_list(getattr(file_record, "glossary_base_ids", "[]"))
+    term_base_ids = (
+        list(dict.fromkeys(term_base_ids_override))
+        if term_base_ids_override is not None
+        else _parse_uuid_list(getattr(file_record, "term_base_ids", "[]"))
+    )
+    if term_base_ids:
+        term_matches_by_text = _build_term_matches_by_text(
+            db,
+            source_texts,
+            term_base_ids,
+            source_language=source_language,
+            target_language=target_language,
+        )
+        for group in groups:
+            group["term_references"] = term_matches_by_text.get(group["source_text"], [])
+
+    glossary_ids = (
+        list(dict.fromkeys(glossary_base_ids_override))
+        if glossary_base_ids_override is not None
+        else _parse_uuid_list(getattr(file_record, "glossary_base_ids", "[]"))
+    )
     if glossary_ids:
         matches_by_text = build_glossary_matches_by_text(
             db,
@@ -710,9 +804,17 @@ def _build_prompt(
         variants = "\n".join(
             f"    - {_encode_line_break_placeholders(value)}" for value in group["variants"]
         )
+        merged_terms: list[dict[str, Any]] = []
+        seen_terms: set[tuple[str, str]] = set()
+        for item in (*group.get("term_references", []), *group.get("glossary_references", [])):
+            key = (str(item.get("source_text") or "").strip().lower(), str(item.get("target_text") or "").strip())
+            if not key[0] or not key[1] or key in seen_terms:
+                continue
+            seen_terms.add(key)
+            merged_terms.append(item)
         glossary = "\n".join(
             f"    - {item['source_text']} → {item['target_text']}"
-            for item in group.get("glossary_references", [])
+            for item in merged_terms
         )
         tm_reference = group.get("tm_reference")
         references = ""
@@ -1100,6 +1202,17 @@ async def generate_batch(
             ))
         groups = list(groups_by_id.values())
         attach_neighbor_context(db, rows, groups, current_user)
+        generation_config = batch_config(batch).get("generation")
+        term_override = (
+            _parse_uuid_values(generation_config.get("term_base_ids"))
+            if isinstance(generation_config, dict) and isinstance(generation_config.get("term_base_ids"), list)
+            else None
+        )
+        glossary_override = (
+            _parse_uuid_values(generation_config.get("glossary_base_ids"))
+            if isinstance(generation_config, dict) and isinstance(generation_config.get("glossary_base_ids"), list)
+            else None
+        )
         for reference_file_id in dict.fromkeys(group["file_record_id"] for group in groups):
             file_record = db.get(FileRecord, reference_file_id)
             file_groups = [group for group in groups if group["file_record_id"] == reference_file_id]
@@ -1108,6 +1221,8 @@ async def generate_batch(
                     db, file_record, file_groups,
                     source_language=batch.source_language,
                     target_language=target_language,
+                    term_base_ids_override=term_override,
+                    glossary_base_ids_override=glossary_override,
                 )
         grouped_by_language[target_language] = groups
         total_groups += len(groups)
@@ -1554,6 +1669,34 @@ def serialize_batch(db: Session, batch: ProofreadingBatch) -> dict[str, Any]:
         if latest_llm_segment and latest_llm_segment.llm_model
         else latest_report.model if latest_report else ""
     )
+    bound_file_ids = list(dict.fromkeys(binding.file_record_id for binding in bindings))
+    bound_files = (
+        db.query(FileRecord).filter(FileRecord.id.in_(bound_file_ids)).all()
+        if bound_file_ids
+        else []
+    )
+    if isinstance(generation.get("term_base_ids"), list):
+        effective_term_base_ids = [str(uid) for uid in _parse_uuid_values(generation.get("term_base_ids"))]
+    else:
+        effective_term_base_ids = [
+            str(uid)
+            for uid in dict.fromkeys(
+                uid
+                for file_record in bound_files
+                for uid in _parse_uuid_list(getattr(file_record, "term_base_ids", "[]"))
+            )
+        ]
+    if isinstance(generation.get("glossary_base_ids"), list):
+        effective_glossary_base_ids = [str(uid) for uid in _parse_uuid_values(generation.get("glossary_base_ids"))]
+    else:
+        effective_glossary_base_ids = [
+            str(uid)
+            for uid in dict.fromkeys(
+                uid
+                for file_record in bound_files
+                for uid in _parse_uuid_list(getattr(file_record, "glossary_base_ids", "[]"))
+            )
+        ]
     return {
         "id": str(batch.id),
         "pair_format": "xlsx" if config.get("pair_format") == "xlsx" else "document",
@@ -1587,6 +1730,8 @@ def serialize_batch(db: Session, batch: ProofreadingBatch) -> dict[str, Any]:
             "user_instructions": str(generation.get("user_instructions") or ""),
             "actual_provider": str(actual_provider or ""),
             "actual_model": str(actual_model or ""),
+            "term_base_ids": effective_term_base_ids,
+            "glossary_base_ids": effective_glossary_base_ids,
         },
         "bindings": [
             {

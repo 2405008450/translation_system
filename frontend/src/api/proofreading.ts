@@ -88,6 +88,8 @@ export interface ProofreadingBatch {
     user_instructions: string
     actual_provider: string
     actual_model: string
+    term_base_ids?: string[]
+    glossary_base_ids?: string[]
   }
   bindings: ProofreadingBinding[]
 }
@@ -171,6 +173,8 @@ export async function generateProofreadingBatch(
     model?: string
     user_instructions?: string
     retry_scope?: 'all' | 'failed_only' | 'unreviewed'
+    term_base_ids?: string[]
+    glossary_base_ids?: string[]
   },
 ) {
   await http.post(`/proofreading-batches/${batchId}/generate`, payload)

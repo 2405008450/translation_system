@@ -41,6 +41,8 @@ export interface MergeProofreadingPayload {
   model?: string
   user_instructions?: string
   retry_scope: MergeProofreadingScope
+  term_base_ids?: string[]
+  glossary_base_ids?: string[]
 }
 const base = (viewId: string) => `/merge-views/${viewId}/proofreading`
 export async function previewMergeProofreading(viewId: string, payload: MergeProofreadingPayload) {

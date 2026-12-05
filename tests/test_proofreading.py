@@ -23,6 +23,8 @@ from app.models import (
     ProofreadingSegmentBaseline,
     Segment,
     SegmentRevision,
+    TermBase,
+    TermEntry,
     TranslationReviewReport,
     TranslationReviewReportItem,
     User,
@@ -64,6 +66,8 @@ TABLES = [
     DocumentAlignmentUnit.__table__,
     ProofreadingColumnBinding.__table__,
     ProofreadingSegmentBaseline.__table__,
+    TermBase.__table__,
+    TermEntry.__table__,
     TranslationReviewReport.__table__,
     TranslationReviewReportItem.__table__,
 ]
@@ -1174,6 +1178,95 @@ class ProofreadingWorkflowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(by_segment[str(segments[0].id)]["review_category"], "terminology")
         self.assertEqual(by_segment[str(segments[1].id)]["review_category"], "")
         self.assertEqual(batch.failed_segments, 0)
+
+    async def test_generation_persists_and_applies_selected_term_bases(self):
+        from app.routers.proofreading import ProofreadingGenerateRequest, prepare_proofreading_generation
+        from app.services.proofreading import _build_prompt, serialize_batch
+
+        mappings = [{
+            "sheet_index": 0,
+            "header_row": 1,
+            "source_column": 1,
+            "targets": [{"target_column": 2, "target_language": "fr-FR"}],
+        }]
+        with patch("app.services.proofreading.attach_project_reference_bases_to_file"):
+            batch = create_batch_from_workbook(
+                self.db,
+                project=self.project,
+                current_user=self.user,
+                raw_bytes=_workbook_bytes(),
+                filename="sample.xlsx",
+                source_language="en-US",
+                mappings=mappings,
+            )
+        french = self.db.query(FileRecord).filter(FileRecord.target_language == "fr-FR").one()
+        term_base = TermBase(
+            name="车载法语术语库",
+            source_language="en-US",
+            target_language="fr-FR",
+            creator_id=self.user.id,
+        )
+        self.db.add(term_base)
+        self.db.flush()
+        self.db.add(TermEntry(
+            term_base_id=term_base.id,
+            source_language="en-US",
+            target_language="fr-FR",
+            source_text="Total distance",
+            target_text="Distance totale officielle",
+            creator_id=self.user.id,
+        ))
+        self.db.commit()
+
+        with patch("app.routers.proofreading.validate_provider_choice"):
+            prepared_batch, prepared_config = prepare_proofreading_generation(
+                self.db,
+                batch.id,
+                ProofreadingGenerateRequest(
+                    provider="auto",
+                    term_base_ids=[term_base.id],
+                ),
+                self.user,
+            )
+        self.db.commit()
+
+        self.assertEqual(prepared_config["generation"]["term_base_ids"], [str(term_base.id)])
+        self.db.refresh(french)
+        self.assertEqual(json.loads(french.term_base_ids), [str(term_base.id)])
+        serialized = serialize_batch(self.db, prepared_batch)
+        self.assertEqual(serialized["generation_settings"]["term_base_ids"], [str(term_base.id)])
+        baseline_payload = get_file_proofreading_baselines(french.id, self.db, self.user)
+        self.assertEqual(baseline_payload["proofreading_context"]["term_base_ids"], [str(term_base.id)])
+        self.assertEqual(baseline_payload["proofreading_context"]["source_language"], "en-US")
+
+        captured_groups = []
+
+        async def fake_review(groups, **_kwargs):
+            captured_groups.extend(groups)
+            return ({
+                group["sid"]: {
+                    "reviewed_target_text": group["variants"][0],
+                    "reason": "保持术语",
+                    "category": "terminology",
+                    "confidence": "high",
+                }
+                for group in groups
+            }, "test", "test-model")
+
+        with (
+            patch("app.services.proofreading._review_group_batch", side_effect=fake_review),
+            patch("app.services.proofreading.sync_file_record_status"),
+        ):
+            await generate_batch(self.db, prepared_batch, current_user=self.user)
+
+        matched = [
+            group for group in captured_groups
+            if any(item["target_text"] == "Distance totale officielle" for item in group.get("term_references", []))
+        ]
+        self.assertTrue(matched)
+        prompt = _build_prompt(matched, "en-US", "fr-FR", "")
+        self.assertIn("术语库命中（必须保持）", prompt)
+        self.assertIn("Total distance → Distance totale officielle", prompt)
 
     async def test_generation_skips_segments_edited_during_llm_call(self):
         mappings = [{

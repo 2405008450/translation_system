@@ -23,11 +23,13 @@ from app.database import get_db
 from app.models import (
     FileAssignment,
     FileRecord,
+    GlossaryBase,
     Project,
     ProofreadingBatch,
     ProofreadingColumnBinding,
     ProofreadingSegmentBaseline,
     Segment,
+    TermBase,
     TranslationReviewReport,
     TranslationReviewReportItem,
     User,
@@ -80,6 +82,32 @@ class ProofreadingGenerateRequest(BaseModel):
     model: str | None = None
     user_instructions: str = Field(default="", max_length=12000)
     retry_scope: Literal["all", "failed_only", "unreviewed"] = "all"
+    term_base_ids: list[UUID] | None = None
+    glossary_base_ids: list[UUID] | None = None
+
+
+def _parse_json_uuid_strings(raw_value: str | None) -> list[str]:
+    try:
+        values = json.loads(raw_value or "[]")
+    except (TypeError, ValueError):
+        return []
+    result: list[str] = []
+    for item in values if isinstance(values, list) else []:
+        try:
+            result.append(str(UUID(str(item))))
+        except (TypeError, ValueError):
+            continue
+    return list(dict.fromkeys(result))
+
+
+def _validate_resource_uuid_ids(db: Session, model_cls, ids: list[UUID], not_found_detail: str) -> list[UUID]:
+    normalized = list(dict.fromkeys(ids))
+    if not normalized:
+        return []
+    existing_ids = {row[0] for row in db.query(model_cls.id).filter(model_cls.id.in_(normalized)).all()}
+    if any(item not in existing_ids for item in normalized):
+        raise HTTPException(status_code=404, detail=not_found_detail)
+    return normalized
 
 
 class ProofreadingExportTaskRequest(BaseModel):
@@ -326,6 +354,35 @@ def prepare_proofreading_generation(db, batch_id, payload, current_user, *, segm
         batch_config = {}
     if not isinstance(batch_config, dict):
         batch_config = {}
+    previous_generation = batch_config.get("generation") if isinstance(batch_config.get("generation"), dict) else {}
+    bound_files = (
+        db.query(FileRecord)
+        .join(ProofreadingColumnBinding, ProofreadingColumnBinding.file_record_id == FileRecord.id)
+        .filter(ProofreadingColumnBinding.batch_id == batch.id)
+        .all()
+    )
+    resolved_term_base_ids: list[str] | None = None
+    if payload.term_base_ids is not None:
+        validated_term_ids = _validate_resource_uuid_ids(db, TermBase, payload.term_base_ids, "选择的术语库不存在。")
+        resolved_term_base_ids = [str(tid) for tid in validated_term_ids]
+        serialized_term_ids = json.dumps(resolved_term_base_ids)
+        primary_term_base_id = validated_term_ids[0] if validated_term_ids else None
+        for bound_file in bound_files:
+            bound_file.term_base_ids = serialized_term_ids
+            bound_file.term_base_id = primary_term_base_id
+    elif isinstance(previous_generation.get("term_base_ids"), list):
+        resolved_term_base_ids = [str(item) for item in previous_generation["term_base_ids"]]
+
+    resolved_glossary_base_ids: list[str] | None = None
+    if payload.glossary_base_ids is not None:
+        validated_glossary_ids = _validate_resource_uuid_ids(db, GlossaryBase, payload.glossary_base_ids, "选择的词汇表不存在。")
+        resolved_glossary_base_ids = [str(gid) for gid in validated_glossary_ids]
+        serialized_glossary_ids = json.dumps(resolved_glossary_base_ids)
+        for bound_file in bound_files:
+            bound_file.glossary_base_ids = serialized_glossary_ids
+    elif isinstance(previous_generation.get("glossary_base_ids"), list):
+        resolved_glossary_base_ids = [str(item) for item in previous_generation["glossary_base_ids"]]
+
     batch_config["generation"] = {
         "provider": provider,
         "model": model or "",
@@ -333,6 +390,8 @@ def prepare_proofreading_generation(db, batch_id, payload, current_user, *, segm
         "retry_scope": retry_scope,
         "started_by_id": str(current_user.id),
         "run_id": str(uuid4()),
+        **({"term_base_ids": resolved_term_base_ids} if resolved_term_base_ids is not None else {}),
+        **({"glossary_base_ids": resolved_glossary_base_ids} if resolved_glossary_base_ids is not None else {}),
         **({"merge_run_id": str(merge_run_id)} if merge_run_id else {}),
         **({"segment_ids": workflow_ids} if workflow_ids is not None else {}),
     }
@@ -612,6 +671,16 @@ def get_file_proofreading_baselines(
         protected_count = sum(s.auto_write_protection == "protected" for s in eligible_workflow_segments(
             db, batch, current_user, include_protected=True,
         ))
+        effective_term_base_ids = (
+            list(dict.fromkeys(str(item) for item in generation["term_base_ids"]))
+            if isinstance(generation.get("term_base_ids"), list)
+            else _parse_json_uuid_strings(getattr(file_record, "term_base_ids", "[]"))
+        )
+        effective_glossary_base_ids = (
+            list(dict.fromkeys(str(item) for item in generation["glossary_base_ids"]))
+            if isinstance(generation.get("glossary_base_ids"), list)
+            else _parse_json_uuid_strings(getattr(file_record, "glossary_base_ids", "[]"))
+        )
         proofreading_context = {
             "can_generate": bool(eligible or protected_count),
             "can_cancel": can_access_all_projects(current_user) or generation.get("started_by_id") == str(current_user.id),
@@ -626,12 +695,15 @@ def get_file_proofreading_baselines(
             "batch_status": batch.status if batch else "",
             "batch_progress": int(batch.progress or 0) if batch else 0,
             "sheet_name": binding.sheet_name,
+            "source_language": batch.source_language if batch else (file_record.source_language or ""),
             "target_language": binding.target_language,
             "provider": str(generation.get("provider") or "auto"),
             "model": str(generation.get("model") or ""),
             "user_instructions": str(generation.get("user_instructions") or ""),
             "actual_provider": str(actual_provider or ""),
             "actual_model": str(actual_model or ""),
+            "term_base_ids": effective_term_base_ids,
+            "glossary_base_ids": effective_glossary_base_ids,
             "failed_segments": int(batch.failed_segments or 0) if batch else 0,
             "target_revision_export_available": bool(
                 batch and target_revision_export_available(batch)

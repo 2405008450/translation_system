@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import { supportsAlignment } from '../utils/workflowCapabilities'
 import Modal from './base/Modal.vue'
 import LLMModelSelect from './LLMModelSelect.vue'
+import ProofreadingTermBaseSelector from './ProofreadingTermBaseSelector.vue'
 import {
   PROOFREADING_DEFAULT_OPENROUTER_MODEL, proofreadingOpenRouterModels, type ProofreadingProvider,
 } from '../utils/proofreadingGeneration'
@@ -54,6 +55,7 @@ interface GenerationDraft {
   model: string
   userInstructions: string
   retryScope: 'all' | 'failed_only'
+  termBaseIds: string[]
 }
 
 const fileInput = ref<HTMLInputElement | null>(null)
@@ -93,7 +95,9 @@ function canConfigureBatch(batch: ProofreadingBatch) {
 
 function openGenerationSettings(batch: ProofreadingBatch) {
   if (actionBatchId.value || !canConfigureBatch(batch)) return
-  generationDraft(batch).retryScope = batch.failed_segments > 0 ? 'failed_only' : 'all'
+  const draft = generationDraft(batch)
+  draft.retryScope = batch.failed_segments > 0 ? 'failed_only' : 'all'
+  draft.termBaseIds = [...(batch.generation_settings?.term_base_ids || [])]
   generationBatchId.value = batch.id
   generationError.value = ''
 }
@@ -123,6 +127,7 @@ function generationDraft(batch: ProofreadingBatch) {
         ? PROOFREADING_DEFAULT_OPENROUTER_MODEL : provider === 'deepseek' ? 'deepseek-chat' : ''),
       userInstructions: batch.generation_settings?.user_instructions || '',
       retryScope: batch.failed_segments > 0 ? 'failed_only' : 'all',
+      termBaseIds: [...(batch.generation_settings?.term_base_ids || [])],
     }
   }
   return generationDrafts[batch.id]
@@ -267,10 +272,16 @@ async function startGeneration(batch: ProofreadingBatch) {
       model: draft.model || undefined,
       user_instructions: draft.userInstructions.trim(),
       retry_scope: draft.retryScope,
+      term_base_ids: [...draft.termBaseIds],
     })
     batch.status = 'queued'
-    batch.generation_settings = { ...batch.generation_settings, provider: draft.provider,
-      model: draft.model, user_instructions: draft.userInstructions.trim() }
+    batch.generation_settings = {
+      ...batch.generation_settings,
+      provider: draft.provider,
+      model: draft.model,
+      user_instructions: draft.userInstructions.trim(),
+      term_base_ids: [...draft.termBaseIds],
+    }
     generationBatchId.value = ''
     startPolling()
     await refreshBatches()
@@ -833,6 +844,12 @@ defineExpose({ refreshBatches })
                 <span>仅重试生成失败项（{{ generationBatch.failed_segments }} 条）</span>
               </label>
             </fieldset>
+            <ProofreadingTermBaseSelector
+              v-model="generationDraft(generationBatch).termBaseIds"
+              :source-language="generationBatch.source_language"
+              :target-languages="generationBatch.bindings.map((binding) => binding.target_language).filter(Boolean)"
+              :disabled="Boolean(actionBatchId) || !canConfigureBatch(generationBatch)"
+            />
             <label class="field proofreading-generation-config__prompt">
               <span class="field__label"><MessageSquareText :size="14" />本批次校对提示词</span>
               <textarea
@@ -842,7 +859,7 @@ defineExpose({ refreshBatches })
                 maxlength="12000"
                 placeholder="例如：统一车载诊断术语；保持缩写不变；语气简洁；不要改写法规编号。该内容会追加到系统和项目校对规则中。"
               />
-              <small>直接调用 LLM 校对，不使用 TM / 词汇表。留空时使用系统默认规则和项目翻译规则。</small>
+              <small>已勾选的术语库及文件已绑定的参考资源会自动参与校对。留空时使用系统默认规则和项目翻译规则。</small>
             </label>
           </section>
         </fieldset>

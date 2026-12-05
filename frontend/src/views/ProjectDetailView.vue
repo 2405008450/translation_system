@@ -58,6 +58,7 @@ import Modal from '../components/base/Modal.vue'
 import PreTranslateDialog from '../components/PreTranslateDialog.vue'
 import Pagination from '../components/Pagination.vue'
 import ProofreadingPanel from '../components/ProofreadingPanel.vue'
+import BatchProofreadingDialog from '../components/BatchProofreadingDialog.vue'
 import ResourceImportDialog from '../components/ResourceImportDialog.vue'
 import StateView from '../components/base/StateView.vue'
 import TermExtractionDialog from '../components/TermExtractionDialog.vue'
@@ -1408,6 +1409,31 @@ const preTranslateButtonTitle = computed(() => (
         ? '无权处理所选任务'
         : ''
 ))
+const showBatchProofreadingDialog = ref(false)
+const canOpenBatchProofreading = computed(() => (
+  isProofreadingProject.value
+  && selectedFileIds.value.size > 0
+  && !hasSelectedLockedFile.value
+  && !hasSelectedNonWritableFile.value
+  && selectedProjectFiles.value.some((row) => Boolean(row.proofreading?.batch_id))
+))
+const batchProofreadingButtonTitle = computed(() => {
+  if (selectedFileIds.value.size === 0) return '请先勾选至少一个校对语言任务'
+  if (hasSelectedLockedFile.value) return '所选任务包含已锁定文件，无法批量校对'
+  if (hasSelectedNonWritableFile.value) return '无权处理所选任务'
+  if (!selectedProjectFiles.value.some((row) => Boolean(row.proofreading?.batch_id))) {
+    return '所选文件没有可启动的校对批次'
+  }
+  return '批量 LLM 校对'
+})
+function openBatchProofreadingDialog() {
+  if (!canOpenBatchProofreading.value) return
+  showBatchProofreadingDialog.value = true
+}
+async function handleBatchProofreadingStarted() {
+  await loadProject()
+  await proofreadingPanelRef.value?.refreshBatches?.()
+}
 const canAssignSelectedFile = computed(() => (
   canAssignProject.value
   && Boolean(project.value)
@@ -7965,6 +7991,19 @@ onBeforeUnmount(() => {
                   <span>{{ t('projectDetail.preTranslate.button') }}</span>
                 </button>
                 <button
+                  v-else
+                  class="button pd-toolbar-action-button pd-toolbar-action-button--labeled pd-toolbar-action-button--accent"
+                  type="button"
+                  data-testid="batch-proofreading-button"
+                  :disabled="!canOpenBatchProofreading"
+                  :title="batchProofreadingButtonTitle"
+                  aria-label="批量校对"
+                  @click="openBatchProofreadingDialog"
+                >
+                  <Sparkles :size="15" />
+                  <span>批量校对</span>
+                </button>
+                <button
                   class="button pd-toolbar-action-button pd-toolbar-action-button--labeled"
                   type="button"
                   :disabled="!canOpenTermExtraction"
@@ -9175,6 +9214,13 @@ onBeforeUnmount(() => {
       @close="closePreTranslateDialog"
       @done="handlePreTranslateDone"
       @progress="handlePreTranslateProgress"
+    />
+    <BatchProofreadingDialog
+      v-if="isProofreadingProject"
+      :open="showBatchProofreadingDialog"
+      :files="selectedProjectFiles"
+      @close="showBatchProofreadingDialog = false"
+      @started="void handleBatchProofreadingStarted()"
     />
     <TermExtractionDialog
       :open="showTermExtractionDialog"

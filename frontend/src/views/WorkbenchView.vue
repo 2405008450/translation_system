@@ -91,6 +91,7 @@ import ReferencePanel from '../components/ReferencePanel.vue'
 import TranslationReviewPanel from '../components/TranslationReviewPanel.vue'
 import WorkflowProgressSummary from '../components/WorkflowProgressSummary.vue'
 import WorkflowProofreadingExportOptions from '../components/WorkflowProofreadingExportOptions.vue'
+import ProofreadingTermBaseSelector from '../components/ProofreadingTermBaseSelector.vue'
 import { http } from '../api/http'
 import {
   deleteAlignmentPair,
@@ -344,12 +345,15 @@ type ProofreadingBaselineResponse = {
     batch_status: string
     batch_progress?: number
     sheet_name: string
+    source_language?: string
     target_language: string
     provider: string
     model: string
     user_instructions: string
     actual_provider: string
     actual_model: string
+    term_base_ids?: string[]
+    glossary_base_ids?: string[]
     failed_segments: number
     target_revision_export_available: boolean
     pair_format?: 'xlsx' | 'document'
@@ -476,11 +480,13 @@ const proofreadingGenerationDraft = reactive<{
   model: string
   userInstructions: string
   retryScope: ProofreadingRetryScope
+  termBaseIds: string[]
 }>({
   provider: 'auto',
   model: '',
   userInstructions: '',
   retryScope: 'all',
+  termBaseIds: [],
 })
 let proofreadingGenerationPollTimer: number | null = null
 const mergeProofreadingScope = ref<'merge_view' | 'current_file'>('merge_view')
@@ -597,6 +603,7 @@ function openProofreadingGenerateDialog() {
     proofreadingGenerationDraft.provider = 'openrouter'
     proofreadingGenerationDraft.model = PROOFREADING_DEFAULT_OPENROUTER_MODEL
     proofreadingGenerationDraft.userInstructions = context?.user_instructions || ''
+    proofreadingGenerationDraft.termBaseIds = [...(context?.term_base_ids || [])]
     proofreadingGenerateError.value = ''
     showProofreadingGenerateDialog.value = true
     void refreshMergeProofreadingPreview()
@@ -610,6 +617,7 @@ function openProofreadingGenerateDialog() {
     || (proofreadingGenerationDraft.provider === 'openrouter' ? PROOFREADING_DEFAULT_OPENROUTER_MODEL : '')
   proofreadingGenerationDraft.userInstructions = context.user_instructions || ''
   proofreadingGenerationDraft.retryScope = context.failed_segments > 0 ? 'failed_only' : 'all'
+  proofreadingGenerationDraft.termBaseIds = [...(context.term_base_ids || [])]
   proofreadingGenerateError.value = ''
   showProofreadingGenerateDialog.value = true
 }
@@ -625,6 +633,7 @@ function mergeProofreadingPayload() {
     model: proofreadingGenerationDraft.model || undefined,
     user_instructions: proofreadingGenerationDraft.userInstructions.trim(),
     retry_scope: proofreadingGenerationDraft.retryScope,
+    term_base_ids: [...proofreadingGenerationDraft.termBaseIds],
   }
 }
 async function refreshMergeProofreadingPreview() {
@@ -793,12 +802,14 @@ async function submitProofreadingGeneration() {
       model: proofreadingGenerationDraft.model || undefined,
       user_instructions: proofreadingGenerationDraft.userInstructions.trim(),
       retry_scope: proofreadingGenerationDraft.retryScope,
+      term_base_ids: [...proofreadingGenerationDraft.termBaseIds],
     })
     if (proofreadingContext.value) {
       proofreadingContext.value.batch_status = 'queued'
       proofreadingContext.value.provider = proofreadingGenerationDraft.provider
       proofreadingContext.value.model = proofreadingGenerationDraft.model
       proofreadingContext.value.user_instructions = proofreadingGenerationDraft.userInstructions.trim()
+      proofreadingContext.value.term_base_ids = [...proofreadingGenerationDraft.termBaseIds]
     }
     showProofreadingGenerateDialog.value = false
     toast.success('LLM 校对任务已开始')
@@ -14292,6 +14303,14 @@ onBeforeRouteLeave(async () => {
             </span>
           </label>
         </fieldset>
+        <ProofreadingTermBaseSelector
+          v-model="proofreadingGenerationDraft.termBaseIds"
+          :source-language="proofreadingContext?.source_language || segmentStore.fileRecord?.source_language || ''"
+          :target-languages="(proofreadingContext?.target_language || segmentStore.fileRecord?.target_language)
+            ? [proofreadingContext?.target_language || segmentStore.fileRecord?.target_language || '']
+            : []"
+          :disabled="proofreadingGenerating"
+        />
         <label class="field proofreading-generate-dialog__prompt">
           <span class="field__label">本批次校对提示词</span>
           <textarea
@@ -14302,7 +14321,7 @@ onBeforeRouteLeave(async () => {
             :disabled="proofreadingGenerating"
             placeholder="例如：统一金融术语；保留机构英文全称；语气正式简洁；不要改写法规编号。"
           />
-          <small>提示词会追加到系统和项目校对规则中；此流程直接调用 LLM，不使用 TM / 词汇表。</small>
+          <small>提示词会追加到系统和项目校对规则中；已勾选的术语库及文件已绑定的参考资源会自动参与校对。</small>
         </label>
         <div v-if="props.mergeViewId" data-testid="merge-proofreading-preview">
           <p>{{ mergeProofreadingScope === 'merge_view' ? '整个视图（包含全部分页）' : '当前文件' }} · {{ mergeProofreadingPreviewLoading ? '正在检查…' : `待校对 ${mergeProofreadingPreview?.pending || 0} 条` }}</p>
