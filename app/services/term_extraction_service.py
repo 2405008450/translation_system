@@ -23,7 +23,6 @@ TERM_EXTRACTION_MODEL = "google/gemini-3.5-flash"
 TERM_EXTRACTION_MODEL_OPTIONS = (
     "google/gemini-4-neon",
     "google/gemini-4-hydrogen",
-    "google/gemini-4-carbon",
     "google/gemini-4-argon",
     "google/gemini-3.8-flash",
     "google/gemini-3.5-flash",

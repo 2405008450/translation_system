@@ -272,6 +272,7 @@ export const useSegmentStore = defineStore('segment', () => {
   const loadingAllSegments = ref(false)
   const previewLoading = ref(false)
   const saving = ref(false)
+  const officialNameEvents = ref<import('../utils/llmStream').NameEvent[]>([])
   const llmRunning = ref(false)
   const syncMessage = ref(translate('stores.segment.syncIdle'))
   const llmMessage = ref(translate('stores.segment.llmReady'))
@@ -1404,6 +1405,7 @@ export const useSegmentStore = defineStore('segment', () => {
     saving.value = false
     llmRunning.value = false
     syncMessage.value = translate('stores.segment.syncIdle')
+    officialNameEvents.value = []
     llmMessage.value = translate('stores.segment.llmReady')
     llmPlannedCount.value = 0
     llmProcessedCount.value = 0
@@ -2951,6 +2953,7 @@ export const useSegmentStore = defineStore('segment', () => {
     llmPlannedCount.value = 0
     llmProcessedCount.value = 0
     llmErrorCount.value = 0
+    officialNameEvents.value = []
     llmMessage.value = translate('stores.segment.llmStarting')
 
     try {
@@ -2975,6 +2978,7 @@ export const useSegmentStore = defineStore('segment', () => {
             sentence_id: realSentenceId,
             guideline_template_id: guidelineOptions.guidelineTemplateId || null,
             temporary_prompt: guidelineOptions.temporaryPrompt || '',
+            verify_official_names: !!guidelineOptions.verifyOfficialNames,
             translation_scenario: guidelineOptions.translationScenario || 'standard',
           }),
           signal: llmAbortController?.signal,
@@ -3071,6 +3075,16 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   function handleLLMEvent(event: string, data: Record<string, unknown>, fileRecordId?: string | null) {
+    if (event === 'official_names') {
+      const stage = String(data.stage)
+      if (['results', 'limit', 'unavailable', 'failed', 'done'].includes(stage)) {
+        officialNameEvents.value.push({ stage, items: Array.isArray(data.items) ? data.items : [] })
+      }
+      if (stage === 'extract' || stage === 'search' || stage === 'results') {
+        llmMessage.value = translate('llm.names.progress', { current: Number(data.current), total: Number(data.total) })
+      }
+      return
+    }
     if (event === 'start') {
       const total = Number(data.total || 0)
       llmPlannedCount.value = total
@@ -3304,6 +3318,7 @@ export const useSegmentStore = defineStore('segment', () => {
     loadingAllSegments,
     previewLoading,
     saving,
+    officialNameEvents,
     llmRunning,
     syncMessage,
     llmMessage,

@@ -85,7 +85,9 @@ class Settings(BaseSettings):
     deepseek_model: str = "deepseek-chat"
     openrouter_api_key: str | None = None
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
-    openrouter_model: str = "google/gemini-4-argon"
+    openrouter_model: str = "google/gemini-4-hydrogen"
+    entity_web_domains: str = "gov.hk,gov.mo,gov.cn,un.org,who.int,europa.eu"
+    entity_web_max_terms: int = 20
     online_term_search_engine: str = "auto"
     online_term_search_model: str | None = None
     online_term_search_max_results: int = 5
@@ -267,6 +269,10 @@ class Settings(BaseSettings):
     jwt_secret_key: str = DEFAULT_JWT_SECRET_KEY
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 1440
+    # 外部管理系统（xinshi_system）单点登录（SSO）配置
+    xinshi_sso_enabled: bool = False
+    xinshi_sso_secret: str = ""
+    xinshi_sso_max_ttl_seconds: int = Field(default=120, ge=10, le=600)
     log_level: str = "INFO"
     cors_allow_origins: list[str] = Field(
         default_factory=lambda: [

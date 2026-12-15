@@ -241,6 +241,7 @@ from app.services.guideline_repository import (
     save_guideline_template,
     update_guideline_template,
 )
+from app.services.entity_verification import apply_verified, verify_names
 from app.services.glossary_matcher import build_glossary_matches_by_text
 from app.services.reference_sync_service import attach_project_reference_bases_to_file
 from app.services.llm_service import (
@@ -1997,6 +1998,7 @@ class LLMTranslateRequest(BaseModel):
     model: str | None = Field(default=None, max_length=120)
     sentence_id: str | None = None
     translation_unit: Literal["paragraph", "sentence"] = "paragraph"
+    verify_official_names: bool = False
     translation_scenario: LLMTranslationScenario = "standard"
     translation_guidelines: str = ""
     guideline_template_id: str | None = None
@@ -2070,6 +2072,7 @@ class PretranslationRunRequest(BaseModel):
     llm_provider: Literal["auto", "deepseek", "openrouter"] = "openrouter"
     llm_model: str | None = Field(default=None, max_length=120)
     llm_translation_unit: Literal["paragraph", "sentence"] = "paragraph"
+    verify_official_names: bool = False
     llm_translation_scenario: LLMTranslationScenario = "standard"
     guideline_template_id: str | None = None
     temporary_prompt: str = Field(default="", max_length=8000)
@@ -2221,6 +2224,7 @@ def _serialize_pretranslation_run(
         "completed_files": int(run.completed_files or 0),
         "failed_files": int(run.failed_files or 0),
         "canceled_files": int(run.canceled_files or 0),
+        "official_name_reports": _load_pretranslation_options(run).get("official_name_reports", {}),
         "llm_translation_scenario": _load_pretranslation_options(run).get("llm_translation_scenario") or "standard",
         "created_by_id": str(run.created_by_id) if run.created_by_id else None,
         "created_by": serialize_user(run.created_by) if run.created_by else None,
@@ -2455,6 +2459,7 @@ async def _run_pretranslation_llm_stage(task_id: UUID, options: dict[str, Any]) 
         provider=options.get("llm_provider") or "openrouter",
         model=requested_model,
         translation_unit=options.get("llm_translation_unit") or "paragraph",
+        verify_official_names=options.get("verify_official_names", False),
         translation_scenario=options.get("llm_translation_scenario") or "standard",
         guideline_template_id=options.get("guideline_template_id") or None,
         temporary_prompt=options.get("temporary_prompt") or "",
@@ -2498,6 +2503,7 @@ async def _run_pretranslation_llm_stage(task_id: UUID, options: dict[str, Any]) 
         errors = 0
         skipped = 0
         last_heartbeat = datetime.min
+        report = []
         async for chunk in response.body_iterator:
             for event_name, payload in _parse_sse_events(chunk):
                 if event_name == "start":
@@ -2515,6 +2521,28 @@ async def _run_pretranslation_llm_stage(task_id: UUID, options: dict[str, Any]) 
                             else "LLM 没有需要处理的句段"
                         ),
                         current_action="waiting_model" if total else "llm_skipped",
+                    )
+                elif event_name == "official_names":
+                    stage = payload.get("stage")
+                    if stage == "heartbeat":
+                        continue
+                    if stage in {"results", "limit", "done", "unavailable", "failed"}:
+                        report.append(payload)
+                    if stage in {"done", "unavailable", "failed"}:
+                        try:
+                            with SessionLocal() as report_db:
+                                run = report_db.query(PretranslationRun).filter_by(id=task.run_id).with_for_update().one()
+                                saved = _load_pretranslation_options(run)
+                                saved.setdefault("official_name_reports", {})[str(task.file_record_id)] = report
+                                run.options_json = json.dumps(saved, ensure_ascii=False)
+                                report_db.commit()
+                        except Exception:
+                            logger.warning("Unable to save official name report")
+                    _update_pretranslation_task(
+                        task_id, current_action="verifying_names",
+                        message="正在提取专名" if stage == "extract" else
+                        f"官网专名核查 {payload.get('current', 0)}/{payload.get('total', 0)}"
+                        if stage in {"results", "search"} else "专名核查结束，正在准备翻译",
                     )
                 elif event_name == "segment":
                     processed += 1
@@ -18539,8 +18567,38 @@ async def llm_translate_file_record(
                         skipped_protected_segments += 1
                 yield _sse_event(event_name, event_data)
 
+        prepared_tasks = deduplication.tasks
+        if body.verify_official_names:
+            items = []
+            events = verify_names(prepared_tasks, source_language, target_language,
+                                  body.provider, requested_model, current_user_id)
+            pending = None
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        return
+                    pending = asyncio.create_task(anext(events, None))
+                    while not (await asyncio.wait({pending}, timeout=5))[0]:
+                        if await request.is_disconnected():
+                            return
+                        yield _sse_event("official_names", {"stage": "heartbeat"})
+                    event = pending.result()
+                    if event is None:
+                        break
+                    items.extend(event.get("items", []))
+                    yield _sse_event("official_names", event)
+                prepared_tasks = apply_verified(prepared_tasks, items)
+            except Exception as exc:
+                logger.warning("Official name verification skipped (%s)", type(exc).__name__)
+                yield _sse_event("official_names", {"stage": "failed"})
+            finally:
+                if pending is not None and not pending.done():
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                await events.aclose()
+
         async for result in iter_batch_translate(
-            deduplication.tasks,
+            prepared_tasks,
             provider=body.provider,
             translation_guidelines=guidelines,
             translation_unit=body.translation_unit,

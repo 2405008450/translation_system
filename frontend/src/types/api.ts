@@ -1810,6 +1810,7 @@ export type LLMTranslationScenario = 'standard' | 'mixed'
 export type LLMMergeTarget = 'current_file' | 'merge_view'
 
 export interface LLMGuidelineOptions {
+  verifyOfficialNames?: boolean
   translationScenario?: LLMTranslationScenario
   guidelineTemplateId?: string
   temporaryPrompt?: string

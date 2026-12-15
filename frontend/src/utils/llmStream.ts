@@ -1,3 +1,15 @@
+export interface NameEvent {
+  stage: string
+  items?: Array<{
+    source_text: string
+    target_text?: string
+    source_url?: string
+    target_url?: string
+    evidence?: string
+    status: string
+  }>
+}
+
 export interface LLMStreamEvent {
   event: string
   data: Record<string, unknown>

@@ -35,9 +35,11 @@ from app.schemas import (
     InitStatusResponse,
     LoginRequest,
     RegisterRequest,
+    SsoExchangeRequest,
     UpdateUserRequest,
     UserRead,
 )
+from app.services.sso_service import exchange_xinshi_sso_ticket
 
 
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -148,6 +150,14 @@ def login(
     if not user.is_active:
         raise HTTPException(status_code=403, detail="当前用户已被禁用。")
     return AuthResponse.model_validate(build_auth_response(user))
+
+
+@router.post("/sso/exchange", response_model=AuthResponse)
+def sso_exchange(
+    payload: SsoExchangeRequest,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    return AuthResponse.model_validate(exchange_xinshi_sso_ticket(db, payload.ticket))
 
 
 @router.get("/me", response_model=UserRead)

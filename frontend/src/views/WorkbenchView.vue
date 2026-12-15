@@ -67,6 +67,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, t
 import { useI18n } from 'vue-i18n'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
+import OfficialNameReport from '../components/OfficialNameReport.vue'
 import Modal from '../components/base/Modal.vue'
 import { PROOFREADING_DEFAULT_OPENROUTER_MODEL, proofreadingOpenRouterModels } from '../utils/proofreadingGeneration'
 import IssueMarkerDialog from '../components/IssueMarkerDialog.vue'
@@ -1392,6 +1393,7 @@ function handleBottomDrawerResizeKeydown(event: KeyboardEvent) {
 
 const pageError = ref('')
 const llmScope = ref<LLMTranslateScope>('current_segment')
+const verifyOfficialNames = ref(false)
 const llmTranslationScenario = ref<LLMTranslationScenario>('standard')
 const llmMergeTarget = ref<LLMMergeTarget>('current_file')
 const llmProvider = ref<LLMProvider>('deepseek')
@@ -9072,6 +9074,7 @@ async function replaceSegmentPageQueryIfNeeded() {
 }
 
 async function loadTask() {
+  verifyOfficialNames.value = false
   llmTranslationScenario.value = 'standard'
   if (!props.id) {
     pageError.value = t('workbench.errors.taskLoad')
@@ -9159,6 +9162,7 @@ async function loadTask() {
 }
 
 async function loadMergeViewTask() {
+  verifyOfficialNames.value = false
   llmTranslationScenario.value = 'standard'
   if (!props.mergeViewId) {
     return
@@ -9340,6 +9344,7 @@ async function runLLMTranslation() {
     await segmentStore.startLLMTranslation(llmScope.value, llmProvider.value, {
       guidelineTemplateId: selectedGuidelineTemplateId.value || undefined,
       temporaryPrompt: workbenchGuidelines.value,
+      verifyOfficialNames: verifyOfficialNames.value,
       translationScenario: llmTranslationScenario.value,
       model: llmModel.value || undefined,
       sentenceId: llmScope.value === 'current_segment' ? currentSentenceId : undefined,
@@ -10744,6 +10749,11 @@ onBeforeRouteLeave(async () => {
             <option v-for="option in llmScenarioOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
           </select>
         </label>
+        <label :title="t('llm.names.hint')" style="display:flex;align-items:center;gap:5px;white-space:nowrap">
+          <input v-model="verifyOfficialNames" type="checkbox" :disabled="segmentStore.llmRunning" />
+          {{ t('llm.names.label') }}
+        </label>
+        <OfficialNameReport :events="segmentStore.officialNameEvents" />
         <label class="ai-strip__field">
           <span>{{ t('workbench.aiScopeShort') }}</span>
           <select v-model="llmScope" class="field__control" :title="activeMergeFileContextTitle || t('workbench.aiScope')">
@@ -11465,6 +11475,11 @@ onBeforeRouteLeave(async () => {
           </select>
           <span v-if="llmTranslationScenario === 'mixed'" class="field__note" role="note">{{ t('llm.scenario.mixedHint') }}</span>
         </label>
+        <label :title="t('llm.names.hint')" style="display:flex;align-items:center;gap:5px;white-space:nowrap">
+          <input v-model="verifyOfficialNames" type="checkbox" :disabled="segmentStore.llmRunning" />
+          {{ t('llm.names.label') }}
+        </label>
+        <OfficialNameReport :events="segmentStore.officialNameEvents" />
 
         <label class="field field--compact workbench-toolbar__field">
           <span class="field__label">{{ t('workbench.aiScopeShort') }}</span>

@@ -75,6 +75,10 @@ class LoginRequest(BaseModel):
     password: PasswordStr
 
 
+class SsoExchangeRequest(BaseModel):
+    ticket: str = Field(..., min_length=16, max_length=4096)
+
+
 class InitAdminRequest(BaseModel):
     username: UsernameStr
     nickname: NicknameStr | None = None

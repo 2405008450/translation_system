@@ -1,6 +1,6 @@
 // OpenRouter 标准同步调用的现行单价（已包含公开优惠），美元 / 百万 token。
 // pricing.prompt/completion 已为当前价格，不再二次打折；不使用 Batch/Flex 或缓存命中价格替代。
-export const LLM_PRICING_UPDATED_AT = '2026-11-21'
+export const LLM_PRICING_UPDATED_AT = '2026-12-12'
 export const LLM_PRICING_SOURCE_URL = 'https://openrouter.ai/models'
 
 export const openRouterModelPricing: Record<string, { input: number; output: number }> = {
@@ -8,7 +8,6 @@ export const openRouterModelPricing: Record<string, { input: number; output: num
   'openai/gpt-6.2-sol-pro': { input: 2.000000, output: 10.00000 },
   'openai/gpt-6.2-sol': { input: 2.000000, output: 10.00000 },
   'google/gemini-4-hydrogen': { input: 1.5000000, output: 7.5000000 },
-  'google/gemini-4-carbon': { input: 2.000000, output: 10.00000 },
   'openai/gpt-6.1-terra-pro': { input: 1.000000, output: 5.000000 },
   'openai/gpt-6.1-terra': { input: 1.000000, output: 5.000000 },
   'deepseek/deepseek-v4.1-flash-1017': { input: 0.15000000, output: 0.6000000 },
@@ -27,11 +26,8 @@ export const openRouterModelPricing: Record<string, { input: number; output: num
   'google/gemini-3.5-flash-lite': { input: 0.3000000, output: 2.5000000 },
   'openai/gpt-5.6-luna': { input: 0.2000000, output: 1.2000000 },
   'openai/gpt-5.6-terra': { input: 2.000000, output: 12.000000 },
-  'openai/gpt-5.6-sol-pro': { input: 4.000000, output: 20.00000 },
-  'openai/gpt-5.6-sol': { input: 4.000000, output: 20.00000 },
   'google/gemini-3.5-flash': { input: 1.5000000, output: 9.000000 },
   'google/gemini-3.1-flash-lite': { input: 0.25000000, output: 1.5000000 },
-  'openai/gpt-5.5': { input: 5.000000, output: 30.00000 },
   'deepseek/deepseek-v4-pro': { input: 0.9000000, output: 1.5000000 },
   'deepseek/deepseek-v4-flash': { input: 0.09000000, output: 0.18000000 },
   'openai/gpt-5.4-nano': { input: 0.2000000, output: 1.25000000 },
@@ -47,7 +43,6 @@ export const openRouterModelReleaseDates: Record<string, string> = {
   'openai/gpt-6.2-sol-pro': '2026-11-17',
   'openai/gpt-6.2-sol': '2026-11-17',
   'google/gemini-4-hydrogen': '2026-11-12',
-  'google/gemini-4-carbon': '2026-11-10',
   'openai/gpt-6.1-terra-pro': '2026-10-26',
   'openai/gpt-6.1-terra': '2026-10-26',
   'deepseek/deepseek-v4.1-flash-1017': '2026-10-17',
@@ -66,11 +61,8 @@ export const openRouterModelReleaseDates: Record<string, string> = {
   'google/gemini-3.5-flash-lite': '2026-07-21',
   'openai/gpt-5.6-luna': '2026-07-09',
   'openai/gpt-5.6-terra': '2026-07-09',
-  'openai/gpt-5.6-sol-pro': '2026-07-09',
-  'openai/gpt-5.6-sol': '2026-07-09',
   'google/gemini-3.5-flash': '2026-05-19',
   'google/gemini-3.1-flash-lite': '2026-05-07',
-  'openai/gpt-5.5': '2026-04-24',
   'deepseek/deepseek-v4-pro': '2026-04-24',
   'deepseek/deepseek-v4-flash': '2026-04-24',
   'openai/gpt-5.4-nano': '2026-03-17',

@@ -18,7 +18,8 @@ import type {
   TermBase,
   TMCollection,
 } from '../types/api'
-import { consumeLLMStream } from '../utils/llmStream'
+import OfficialNameReport from './OfficialNameReport.vue'
+import { consumeLLMStream, type NameEvent } from '../utils/llmStream'
 import { isProgressComplete } from '../utils/progress'
 import ResourceImportDialog from './ResourceImportDialog.vue'
 import LLMModelSelect from './LLMModelSelect.vue'
@@ -90,6 +91,7 @@ interface PretranslationRunStatus {
   completed_files: number
   failed_files: number
   canceled_files: number
+  official_name_reports?: Record<string, NameEvent[]>
   llm_translation_scenario?: LLMTranslationScenario
   tasks: PretranslationTaskStatus[]
 }
@@ -158,6 +160,8 @@ const llmScope = ref<LLMTranslateScope>('all')
 const llmProvider = ref<LLMProvider>('openrouter')
 const llmModel = ref(defaultLLMModelId)
 const llmTranslationUnit = ref<LLMTranslationUnit>('sentence')
+const verifyOfficialNames = ref(false)
+const nameReports = ref<Record<string, NameEvent[]>>({})
 const llmTranslationScenario = ref<LLMTranslationScenario>('standard')
 const llmGuidelines = ref('')
 const selectedGuidelineTemplateId = ref('')
@@ -551,6 +555,8 @@ watch(() => props.open, (open) => {
   if (open) {
     void loadResources()
     if (!running.value) {
+      verifyOfficialNames.value = false
+      nameReports.value = {}
       llmTranslationScenario.value = 'standard'
       resetProgress()
       applyTMThresholdDefaultFromFiles()
@@ -689,6 +695,7 @@ function buildTaskStatusText(task: PretranslationTaskStatus) {
 }
 
 function applyPretranslationRun(run: PretranslationRunStatus) {
+  nameReports.value = run.official_name_reports || {}
   activeRunId.value = run.id
   llmTranslationScenario.value = run.llm_translation_scenario || 'standard'
   const nextTaskIdsByFileId = { ...activeTaskIdsByFileId.value }
@@ -1221,6 +1228,7 @@ async function runLLMForFile(fileId: string, completedActions: number, actionCou
         guideline_template_id: selectedGuidelineTemplateId.value || null,
         temporary_prompt: llmGuidelines.value,
         translation_unit: llmTranslationUnit.value,
+        verify_official_names: verifyOfficialNames.value,
         translation_scenario: llmTranslationScenario.value,
         glossary_base_ids: useGlossary.value ? selectedGlossaryBaseIds.value : [],
       }),
@@ -1245,6 +1253,11 @@ async function runLLMForFile(fileId: string, completedActions: number, actionCou
           return
         }
 
+        if (event === 'official_names' && ['results', 'limit', 'done', 'unavailable', 'failed'].includes(String(data.stage))) {
+          const events = nameReports.value[fileId] ||= []
+          events.push({ stage: String(data.stage), items: Array.isArray(data.items) ? data.items : [] })
+          return
+        }
         if (event === 'start') {
           plannedCount = Number(data.total || 0)
           processedCount = 0
@@ -1547,6 +1560,7 @@ async function startPreTranslateTaskRun() {
       llm_provider: llmProvider.value,
       llm_model: llmModel.value || null,
       llm_translation_unit: llmTranslationUnit.value,
+      verify_official_names: verifyOfficialNames.value,
       llm_translation_scenario: llmTranslationScenario.value,
       guideline_template_id: selectedGuidelineTemplateId.value || null,
       temporary_prompt: llmGuidelines.value,
@@ -2115,6 +2129,10 @@ onBeforeUnmount(() => {
             <span class="field__note">{{ t('projectDetail.preTranslate.llm.scopeHint') }}</span>
           </label>
         </div>
+        <label class="hint-text">
+          <input v-model="verifyOfficialNames" type="checkbox" :disabled="running || !useLlm" />
+          {{ t('llm.names.label') }} · {{ t('llm.names.hint') }}
+        </label>
         <p v-if="llmTranslationScenario === 'mixed'" class="hint-text" role="note">{{ t('llm.scenario.mixedHint') }}</p>
         <label class="field field--full">
           <span class="field__label">{{ t('projectDetail.preTranslate.llm.guidelineTemplate') }}</span>
@@ -2183,6 +2201,7 @@ onBeforeUnmount(() => {
               <span class="ptd-progress-name">{{ file.filename }}</span>
               <span class="ptd-progress-state">{{ statusByFileId[file.id] || t('projectDetail.preTranslate.progress.pending') }}</span>
             </div>
+            <OfficialNameReport :events="nameReports[file.id]" />
             <div class="ptd-progress-item__bar">
               <div class="progress-bar">
                 <div class="progress-bar__track">

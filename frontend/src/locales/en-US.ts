@@ -413,6 +413,19 @@ const overrides = {
   dashboard: {
     title: 'Data Overview',
     subtitle: 'Track source workload, translation progress, LLM usage, and team activity',
+    hero: {
+      kicker: 'Operations insight',
+      updatedAt: 'Updated {time}',
+      periodTranslated: 'Translated in period',
+      periodLlm: 'LLM processed in period',
+      llmShare: 'LLM share',
+      periodProjects: 'New projects in period',
+      progressDetail: '{translated} of {total} source words translated',
+    },
+    models: {
+      ranking: 'Segments by model',
+      share: '{value}% share',
+    },
     range: {
       label: 'Trend and workload period',
       day: 'Last 30 days',
@@ -426,6 +439,12 @@ const overrides = {
       activeUsers: 'Active users today',
       progress: 'Overall progress',
       resources: 'Resources (projects / files)',
+      periodTotal: '{range}: {value} total',
+      periodNewProjects: '{range}: {value} new projects',
+      peakUsers: 'Peak in period: {value}',
+      filesMeta: '{files} files',
+      trendHint: 'Second half of the period compared with the first half',
+      noChange: 'Flat',
     },
     tabs: {
       languageSources: 'Languages & sources',
@@ -482,6 +501,7 @@ const overrides = {
       title: 'Processing by source (source words)',
       hint: 'Source words processed by human, translation memory, and LLM sources',
       events: '{count} events',
+      total: 'Total source words',
     },
     empty: {
       series: 'No trend data',
@@ -716,7 +736,7 @@ const overrides = {
     preTranslate: {
       llm: {
         modelTipTitle: 'Model selection tip',
-        modelTipBody: 'For routine pre-translation, consider Gemini 4 Hydrogen or GPT-6.1 Terra (or Gemini 3.8 Flash / GPT-6 Luna for lower cost and higher throughput). For extensive translation rules or strict terminology and style requirements, consider Gemini 4 Neon, Gemini 4 Carbon, or GPT-6.2 Sol. Choose based on actual translation quality, response time, and cost.',
+        modelTipBody: 'For routine pre-translation, Gemini 4 Hydrogen is recommended by default, or consider GPT-6.1 Terra (or Gemini 3.8 Flash / GPT-6 Luna for lower cost and higher throughput). For extensive translation rules or strict terminology and style requirements, consider Gemini 4 Neon or GPT-6.2 Sol. Choose based on actual translation quality, response time, and cost.',
         scopeHint: 'The default flow matches TM first, then sends only fuzzy and unmatched segments to the LLM. 100% TM matches usually do not need model rewriting. "Exact match" and "100% match rate" refer to the same state here.',
         contextMode: 'Paragraph context',
         contextModeTitle: 'Off: stable sentence mode. On: strict paragraph context mode with structured JSON output.',
@@ -821,6 +841,19 @@ const overrides = {
       directProvider: 'Direct DeepSeek billing; see current DeepSeek rates',
       note: 'Current reference rates in USD, including public discounts, not per call. Caching, long context and service tiers may vary.',
       source: 'OpenRouter pricing · Updated {date}',
+    },
+    names: {
+      label: 'Verify names online',
+      hint: 'Extracted public names are sent to OpenRouter for search. Extra charges may apply. Only bilingual official evidence is used for this translation.',
+      report: 'Verified {count}/{total}',
+      progress: 'Checking names {current}/{total}',
+      limit: 'Lookup limit reached. Some names may be missing.',
+      unavailable: 'Search or official domains are not configured. Skipped.',
+      failed: 'Verification failed. Using normal translation.',
+      empty: 'No names to check.',
+      verified: 'Official evidence',
+      unverified: 'Insufficient evidence',
+      ambiguous: 'Ambiguous region',
     },
     scenario: {
       label: 'Translation scenario',

@@ -724,6 +724,42 @@ class User(Base):
     )
 
 
+class ExternalUserIdentity(Base):
+    """外部系统用户与本平台 User 的独立绑定表，不修改存量 users 表结构。"""
+
+    __tablename__ = "external_user_identities"
+    __table_args__ = (
+        UniqueConstraint("provider", "external_user_id", name="uq_external_user_identities_provider_ext_id"),
+        Index("ix_external_user_identities_user_id", "user_id"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+        server_default=UUID_SQL_DEFAULT,
+    )
+    provider: Mapped[str] = mapped_column(String(40), nullable=False, default="xinshi_system")
+    external_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    external_username: Mapped[str] = mapped_column(String(120), nullable=False, default="")
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=False), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[DateTime] = mapped_column(
+        DateTime(timezone=False),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )
+
+    user: Mapped["User"] = relationship("User", foreign_keys=[user_id])
+
+
 class GuidelineTemplate(Base):
     __tablename__ = "guideline_templates"
     __table_args__ = (

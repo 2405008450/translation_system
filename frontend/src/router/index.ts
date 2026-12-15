@@ -11,6 +11,7 @@ import GlossaryBaseEditView from '../views/GlossaryBaseEditView.vue'
 const DashboardView = () => import('../views/DashboardView.vue')
 import GlossaryBaseView from '../views/GlossaryBaseView.vue'
 import LoginView from '../views/LoginView.vue'
+import SsoCallbackView from '../views/SsoCallbackView.vue'
 import ProjectDetailView from '../views/ProjectDetailView.vue'
 import ProjectListView from '../views/ProjectListView.vue'
 import TaskListView from '../views/TaskListView.vue'
@@ -63,6 +64,11 @@ const router = createRouter({
       path: '/login',
       name: 'login',
       component: LoginView,
+    },
+    {
+      path: '/sso-callback',
+      name: 'sso-callback',
+      component: SsoCallbackView,
     },
     {
       path: '/tasks/:id/focus',
@@ -325,6 +331,10 @@ function isExternalTranslatorBlockedRoute(name: unknown) {
 router.beforeEach(async (to) => {
   startRouteLoading()
   const authStore = useAuthStore()
+  if (to.name === 'sso-callback') {
+    return true
+  }
+
   if (!authStore.ready) {
     await authStore.bootstrap()
   }

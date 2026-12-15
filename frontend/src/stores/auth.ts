@@ -121,6 +121,20 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
+  async function exchangeSsoTicket(ticket: string) {
+    loading.value = true
+    try {
+      const { data } = await http.post<AuthResponse>('/auth/sso/exchange', {
+        ticket,
+      })
+      setAuth(data)
+      ready.value = true
+      return data
+    } finally {
+      loading.value = false
+    }
+  }
+
   async function initializeAdmin(username: string, password: string) {
     loading.value = true
     try {
@@ -174,6 +188,7 @@ export const useAuthStore = defineStore('auth', () => {
     checkInitStatus,
     fetchMe,
     login,
+    exchangeSsoTicket,
     initializeAdmin,
     registerUser,
     logout,

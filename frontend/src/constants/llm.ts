@@ -14,7 +14,7 @@ export interface LLMModelOption {
   provider: 'openrouter' | 'deepseek'
 }
 
-export const defaultLLMModelId = 'google/gemini-4-argon'
+export const defaultLLMModelId = 'google/gemini-4-hydrogen'
 
 export const llmScenarioOptions: LLMOption<LLMTranslationScenario>[] = [
   {
@@ -67,7 +67,6 @@ export const llmModelOptions: LLMModelOption[] = [
   { id: 'openai/gpt-6.2-sol-pro', name: "GPT-6.2 Sol Pro", family: 'gpt', provider: 'openrouter' },
   { id: 'openai/gpt-6.2-sol', name: "GPT-6.2 Sol", family: 'gpt', provider: 'openrouter' },
   { id: 'google/gemini-4-hydrogen', name: "Gemini 4 Hydrogen", family: 'gemini', provider: 'openrouter' },
-  { id: 'google/gemini-4-carbon', name: "Gemini 4 Carbon", family: 'gemini', provider: 'openrouter' },
   { id: 'openai/gpt-6.1-terra-pro', name: "GPT-6.1 Terra Pro", family: 'gpt', provider: 'openrouter' },
   { id: 'openai/gpt-6.1-terra', name: "GPT-6.1 Terra", family: 'gpt', provider: 'openrouter' },
   { id: 'deepseek/deepseek-v4.1-flash-1017', name: "DeepSeek V4.1 Flash 1017", family: 'deepseek', provider: 'openrouter' },
@@ -86,11 +85,8 @@ export const llmModelOptions: LLMModelOption[] = [
   { id: 'google/gemini-3.5-flash-lite', name: "Gemini 3.5 Flash Lite", family: 'gemini', provider: 'openrouter' },
   { id: 'openai/gpt-5.6-luna', name: "GPT-5.6 Luna", family: 'gpt', provider: 'openrouter' },
   { id: 'openai/gpt-5.6-terra', name: "GPT-5.6 Terra", family: 'gpt', provider: 'openrouter' },
-  { id: 'openai/gpt-5.6-sol-pro', name: "GPT-5.6 Sol Pro", family: 'gpt', provider: 'openrouter' },
-  { id: 'openai/gpt-5.6-sol', name: "GPT-5.6 Sol", family: 'gpt', provider: 'openrouter' },
   { id: 'google/gemini-3.5-flash', name: "Gemini 3.5 Flash", family: 'gemini', provider: 'openrouter' },
   { id: 'google/gemini-3.1-flash-lite', name: "Gemini 3.1 Flash Lite", family: 'gemini', provider: 'openrouter' },
-  { id: 'openai/gpt-5.5', name: "GPT-5.5", family: 'gpt', provider: 'openrouter' },
   { id: 'deepseek/deepseek-v4-pro', name: "DeepSeek V4 Pro 0423", family: 'deepseek', provider: 'openrouter' },
   { id: 'deepseek/deepseek-v4-flash', name: "DeepSeek V4 Flash 0423", family: 'deepseek', provider: 'openrouter' },
   { id: 'openai/gpt-5.4-nano', name: "GPT-5.4 Nano", family: 'gpt', provider: 'openrouter' },
