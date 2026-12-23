@@ -8,12 +8,13 @@ const { t } = useI18n()
 const dialog = ref<HTMLDialogElement>()
 const items = computed(() => props.events?.flatMap(event => event.items || []) || [])
 const warnings = computed(() => props.events?.filter(e => ['limit', 'unavailable', 'failed'].includes(e.stage)))
+const hasWarning = computed(() => warnings.value?.length || items.value.some(item => ['failed', 'rate_limited'].includes(item.status)))
 const count = computed(() => items.value.filter(item => item.status === 'verified').length)
 </script>
 
 <template>
   <button v-if="events?.length" class="name-link" type="button" @click="dialog?.showModal()">
-    {{ t('llm.names.report', { count, total: items.length }) }} {{ warnings?.length ? '⚠' : '' }}
+    {{ t('llm.names.report', { count, total: items.length }) }} {{ hasWarning ? '⚠' : '' }}
   </button>
   <dialog ref="dialog" :aria-label="t('llm.names.label')">
     <form method="dialog"><button type="submit" aria-label="Close">×</button></form>
@@ -23,6 +24,7 @@ const count = computed(() => items.value.filter(item => item.status === 'verifie
     <article v-for="(item, i) in items" :key="i">
       <b>{{ item.source_text }}</b> {{ item.target_text ? ' → ' + item.target_text : '' }}
       <small>{{ t('llm.names.' + item.status) }}</small>
+      <small v-if="item.origin"> · {{ t('llm.names.origin.' + item.origin) }}</small>
       <p v-if="item.evidence">{{ item.evidence }}</p>
       <a v-if="item.source_url?.startsWith('https://')" :href="item.source_url" target="_blank" rel="noopener noreferrer">{{ item.source_url }}</a>
       <p v-if="item.target_url?.startsWith('https://')"><a :href="item.target_url" target="_blank" rel="noopener noreferrer">{{ item.target_url }}</a></p>

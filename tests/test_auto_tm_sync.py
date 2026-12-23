@@ -328,6 +328,108 @@ class AutoTMSyncTests(unittest.TestCase):
         _create_auto_tm_test_schema(db)
         return db
 
+    def test_batch_blur_sync_scoped_to_project_and_language_and_bounded_queries(self):
+        from sqlalchemy import event
+
+        with self._session() as db:
+            project = uuid4()
+            files = [FileRecord(project_id=pid, filename=f"{i}.txt", source_language="en", target_language=lang)
+                     for i, (pid, lang) in enumerate([(project, "zh"), (project, "zh"), (project, "fr"), (uuid4(), "zh")])]
+            rows = [Segment(file_record=files[i % 2 if i < 42 else i - 40], sentence_id=f"s{i}",
+                            source_text="same", display_text="same", source_hash=build_source_hash("same"),
+                            target_text="草稿" if i == 0 else "", source="manual" if i == 0 else "none",
+                            status="none", version=1) for i in range(44)]
+            db.add_all(rows)
+            db.commit()
+            with patch("app.services.project_sync_outbox.project_sync_blur_enabled_for_project", return_value=False):
+                self.assertEqual(enqueue_project_segment_sync(
+                    db, file_record=files[0], segments=rows[:1], blur_sentence_ids={"s0"}), 0)
+            with patch("app.services.project_sync_outbox.project_sync_blur_enabled_for_project", return_value=True):
+                self.assertEqual(enqueue_project_segment_sync(
+                    db, file_record=files[0], segments=rows[:1], blur_sentence_ids={"s0"}), 1)
+            db.commit()
+            self.assertEqual(db.query(ProjectSegmentSyncOutbox).one().trigger_kind, "blur")
+            queries = []
+
+            def count_reads(conn, cursor, statement, *args):
+                if statement.lstrip().upper().startswith("SELECT"):
+                    queries.append(statement)
+
+            event.listen(db.get_bind(), "before_cursor_execute", count_reads)
+            with patch("app.services.project_sync_outbox.publish_segment_changes") as publish:
+                self.assertEqual(process_project_sync_outbox(db), 1)
+            event.remove(db.get_bind(), "before_cursor_execute", count_reads)
+            self.assertLess(len(queries), 12)
+            self.assertEqual(set(publish.call_args.args[0]), {files[0].id, files[1].id})
+            self.assertTrue(all(row.target_text == "草稿" for row in rows[:42]))
+            self.assertTrue(all(row.target_text == "" for row in rows[42:]))
+            self.assertTrue(all(row.project_sync_source_segment_id == rows[0].id for row in rows[1:42]))
+
+    def test_auto_tm_older_claim_does_not_finish_new_confirmation(self):
+        with self._session() as db:
+            item = AutoTMOutbox(file_record_id=uuid4(), segment_id=uuid4(), collection_id=uuid4(),
+                                sentence_id="s1", source_text="source", target_text="old",
+                                source_language="en", target_language="zh")
+            db.add(item)
+            db.commit()
+
+            def reenqueue(session, entries):
+                self.assertEqual(entries[0].target_text, "old")
+                latest = session.query(AutoTMOutbox).one()
+                latest.target_text = "new"
+                latest.status = "pending"
+                latest.last_enqueued_at = datetime.now()
+                session.commit()
+
+            with patch("app.services.auto_tm_sync.batch_upsert_tm_entries", side_effect=reenqueue):
+                self.assertEqual(process_auto_tm_outbox(db), 0)
+            self.assertEqual(item.status, "pending")
+            self.assertEqual(item.target_text, "new")
+
+    def test_tm_rematch_preserves_new_work_enqueued_during_refresh(self):
+        with self._session() as db:
+            file_id, collection_id = uuid4(), uuid4()
+            register_file_rematch_work(db, file_record_id=file_id, collection_ids=[collection_id], count=2)
+            db.commit()
+
+            def refresh(session, **kwargs):
+                self.assertTrue(kwargs["commit_chunks"])
+                register_file_rematch_work(session, file_record_id=file_id, collection_ids=[collection_id], count=3)
+                session.commit()
+                self.assertEqual(session.query(AutoTMRematchQueue).one().status, "running")
+                return 1
+
+            with patch("app.services.auto_tm_sync.refresh_unconfirmed_segment_matches", side_effect=refresh):
+                self.assertEqual(process_due_auto_tm_rematches(db, force=True), 1)
+            queue = db.query(AutoTMRematchQueue).one()
+            self.assertEqual(queue.status, "pending")
+            self.assertEqual(queue.pending_entry_count, 3)
+            self.assertIsNotNone(queue.first_pending_at)
+
+    def test_disable_keeps_confirmed_and_protected_project_translations(self):
+        rows = [Segment(source="project_sync", target_text="保留", status="confirmed"),
+                Segment(source="project_sync", target_text="保留", status="exact", auto_write_protection="protected")]
+        result = disable_project_sync_for_segments(rows)
+        self.assertEqual(result.cleared_count, 0)
+        self.assertTrue(all(row.project_sync_disabled and row.target_text == "保留" for row in rows))
+
+    def test_no_changes_avoids_workflow_stats_and_document_parsing(self):
+        with self._session() as db:
+            file = FileRecord(filename="test.docx")
+            db.add(file)
+            db.commit()
+            cursor = datetime.now().isoformat()
+            with (patch.object(api, "_require_file_record_read_access"),
+                  patch.object(api, "_assign_file_segments_to_first_workflow_step") as assign,
+                  patch.object(api, "_get_segment_status_stats") as stats,
+                  patch.object(api, "_build_target_automatic_numbering_text_map") as numbering):
+                result = api.get_file_record_segment_changes(file.id, cursor, db=db, current_user=User(role="admin"))
+            self.assertEqual(result["segments"], [])
+            self.assertEqual(result["next_cursor"], cursor)
+            assign.assert_not_called()
+            stats.assert_not_called()
+            numbering.assert_not_called()
+
     def test_confirmed_segment_is_enqueued_and_written_to_bound_memory(self):
         with self._session() as db:
             user = User(username="translator", hashed_password="x", role="user")

@@ -7,11 +7,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import func, or_
-from sqlalchemy.orm import Session
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session, contains_eager
 
 from app.database import SessionLocal
-from app.models import FileRecord, Segment, SegmentRevision, User
+from app.models import FileRecord, ReviewSyncGroup, ReviewSyncMember, Segment, SegmentRevision, User
 from app.services.analytics_service import count_source_words, record_translation_metric_event
 from app.services.automatic_numbering import (
     is_word_document_filename,
@@ -130,10 +130,11 @@ def disable_project_sync_for_segments(
             summary.disabled_count += 1
             changed = True
 
-        if (segment.source or "") == PROJECT_SYNC_SOURCE:
-            if normalize_text(segment.target_text):
-                summary.cleared_count += 1
+        if (segment.source or "") == PROJECT_SYNC_SOURCE and segment.status != "confirmed":
+            had_text = bool(normalize_text(segment.target_text))
             if _clear_project_synced_segment_fields(segment):
+                if had_text:
+                    summary.cleared_count += 1
                 changed = True
 
         if changed:
@@ -255,6 +256,42 @@ def sync_project_repeated_segments_from_segments(
     return summary
 
 
+def _locked_sync_rows(
+    db: Session, project_id: UUID, source_language: str, target_language: str, source_hash: str,
+) -> list[Segment]:
+    """按固定顺序锁句段后批量排除修订组，避免锁内逐行刷新。"""
+    rows = (
+        db.query(Segment)
+        .join(FileRecord, Segment.file_record_id == FileRecord.id)
+        .options(contains_eager(Segment.file_record).load_only(
+            FileRecord.id, FileRecord.project_id, FileRecord.filename,
+            FileRecord.source_language, FileRecord.target_language,
+        ))
+        .populate_existing()
+        .filter(
+            FileRecord.project_id == project_id,
+            FileRecord.source_language == source_language if source_language else func.coalesce(FileRecord.source_language, "") == "",
+            FileRecord.target_language == target_language if target_language else func.coalesce(FileRecord.target_language, "") == "",
+            Segment.source_hash == source_hash,
+            _segment_project_sync_enabled(),
+        )
+        .order_by(Segment.id.asc())
+        .with_for_update(of=Segment)
+        .all()
+    )
+    if not rows:
+        return []
+    managed = set(db.scalars(
+        select(ReviewSyncMember.segment_id).join(ReviewSyncGroup)
+        .where(
+            ReviewSyncMember.segment_id.in_([row.id for row in rows]),
+            ReviewSyncMember.active.is_(True),
+            ReviewSyncGroup.status == "pending",
+        )
+    ))
+    return [row for row in rows if row.id not in managed]
+
+
 def sync_project_segments_for_hash(
     db: Session,
     *,
@@ -273,26 +310,13 @@ def sync_project_segments_for_hash(
     if not source_hash:
         return summary
 
-    rows = (
-        db.query(Segment)
-        .join(FileRecord, Segment.file_record_id == FileRecord.id)
-        .filter(
-            FileRecord.project_id == project_id,
-            func.coalesce(FileRecord.source_language, "") == (source_language or ""),
-            func.coalesce(FileRecord.target_language, "") == (target_language or ""),
-            Segment.source_hash == source_hash,
-            _segment_project_sync_enabled(),
-        )
-        .order_by(Segment.id.asc())
-        .with_for_update(of=Segment)
-        .all()
-    )
+    rows = _locked_sync_rows(db, project_id, source_language, target_language, source_hash)
     if len(rows) < 2:
         return summary
 
     candidates = [
         candidate
-        for candidate in (_build_candidate(row) for row in rows)
+        for candidate in (_build_candidate(row, review_checked=True) for row in rows)
         if candidate is not None
     ]
     resolved = _resolve_candidate(candidates)
@@ -304,6 +328,7 @@ def sync_project_segments_for_hash(
     targets = [row for row in rows if row.id != resolved.segment.id]
     _apply_candidate_to_targets(
         db,
+        already_locked=True,
         candidate=resolved,
         targets=targets,
         summary=summary,
@@ -331,32 +356,20 @@ def sync_project_segments_from_source(
     if not source_hash:
         return summary
 
-    rows = (
-        db.query(Segment)
-        .join(FileRecord, Segment.file_record_id == FileRecord.id)
-        .filter(
-            FileRecord.project_id == project_id,
-            func.coalesce(FileRecord.source_language, "") == (source_language or ""),
-            func.coalesce(FileRecord.target_language, "") == (target_language or ""),
-            Segment.source_hash == source_hash,
-            _segment_project_sync_enabled(),
-        )
-        .order_by(Segment.id.asc())
-        .with_for_update(of=Segment)
-        .all()
-    )
+    rows = _locked_sync_rows(db, project_id, source_language, target_language, source_hash)
     source_segment = next((row for row in rows if row.id == source_segment_id), None)
     if source_segment is None or int(source_segment.version or 1) != int(source_version):
         summary.stale_source_count += 1
         return summary
 
-    candidate = _build_candidate(source_segment)
+    candidate = _build_candidate(source_segment, review_checked=True)
     if candidate is None:
         summary.stale_source_count += 1
         return summary
 
     _apply_candidate_to_targets(
         db,
+        already_locked=True,
         candidate=candidate,
         targets=[row for row in rows if row.id != source_segment.id],
         summary=summary,
@@ -762,12 +775,14 @@ def _apply_candidate_to_targets(
     summary: ProjectSegmentSyncSummary,
     current_file_id: UUID,
     current_user,
+    already_locked: bool = False,
 ) -> None:
     db.flush()
     for target in targets:
         if target.id == candidate.segment.id:
             continue
-        db.refresh(target, with_for_update=True)
+        if not already_locked:
+            db.refresh(target, with_for_update=True)
         if target.project_sync_disabled:
             continue
         if not automatic_write_allowed(target, entrypoint="project_sync") or not _is_safe_project_sync_target(target):
@@ -816,11 +831,11 @@ def _apply_candidate_to_targets(
             summary.current_file_segments.append(target)
 
 
-def _build_candidate(segment: Segment) -> _SyncCandidate | None:
+def _build_candidate(segment: Segment, *, review_checked: bool = False) -> _SyncCandidate | None:
     from sqlalchemy.orm import object_session
     from app.services.review_sync import active_member
     db = object_session(segment)
-    if db is not None and active_member(db, segment.id):
+    if not review_checked and db is not None and active_member(db, segment.id):
         return None
     if not normalize_text(segment.target_text):
         return None

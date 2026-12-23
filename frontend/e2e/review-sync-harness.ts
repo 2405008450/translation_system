@@ -3,7 +3,12 @@ import { createPinia, setActivePinia } from 'pinia'
 import { useSegmentStore } from '../src/stores/segment'
 import { http } from '../src/api/http'
 
-setActivePinia(createPinia())
+import SegmentEditorRow from '../src/components/SegmentEditorRow.vue'
+import { i18n } from '../src/i18n'
+
+const pinia = createPinia()
+setActivePinia(pinia)
+const editor = new URLSearchParams(location.search).has('editor')
 const store = useSegmentStore()
 const requests: Array<{ method: string; url: string; body: any }> = []
 const merge = new URLSearchParams(location.search).has('merge')
@@ -11,7 +16,7 @@ const rows = [
   { id: 'one', file_record_id: 'file1', sentence_id: 's1' },
   { id: 'two', file_record_id: merge ? 'file2' : 'file1', sentence_id: merge ? 's1' : 's2' },
 ].map(row => ({ ...row, source_text: '相同原文', display_text: '相同原文', target_text: 'A',
-  source: 'manual', status: 'confirmed', version: 1, review_sync_enabled: true, can_write: true }))
+  source: 'manual', status: 'confirmed', version: 1, review_sync_enabled: !editor, can_write: true }))
 let revisions: any[] = []
 let fail = false
 let taskPending = false
@@ -52,7 +57,7 @@ http.defaults.adapter = async config => {
       Object.assign(row, { review_sync_group_id: 'group1' })
       revisions = [revision(row, row.target_text)]
     }
-    data = { updated_count: body.updates.length, conflicts: [], segments: rows.filter(r => r.file_record_id === fileId), status_stats: stats }
+    data = { blur_sync_enabled: true, updated_count: body.updates.length, conflicts: [], segments: rows.filter(r => r.file_record_id === fileId), status_stats: stats }
   } else if (method === 'patch' && url.startsWith('/revisions/')) {
     revisions.forEach(r => { r.status = body.status })
     rows.forEach(r => { if (body.status === 'rejected') r.target_text = 'A'; r.version++ })
@@ -84,10 +89,14 @@ async function initialize() {
   if (merge) await store.loadMergeView('merge1')
   else await store.loadTask('file1')
   store.startRevisionTracking()
-  ;(window as any).reviewHarness = { store, requests, setFailure: (value: boolean) => { fail = value } }
+  ;(window as any).reviewHarness = { store, http, requests, setFailure: (value: boolean) => { fail = value } }
   createApp({ render: () => h('main', [
     ...store.segments.map(row => {
       const key = merge ? `${row.file_record_id}:${row.sentence_id}` : row.sentence_id
+      if (editor) return h(SegmentEditorRow, {
+        segment: row, segmentKey: key, index: store.segments.indexOf(row), active: store.activeSentenceId === key,
+        onUpdate: store.updateTarget, onFocus: store.setActiveSentence, onBlurCommit: store.syncBlurredSegment,
+      })
       const trace = store.getRevisionTrace(key)
       return h('section', { 'data-testid': row.id }, [
         h('input', { value: row.target_text, onInput: (e: Event) => store.updateTarget(key, (e.target as HTMLInputElement).value),
@@ -97,6 +106,6 @@ async function initialize() {
       ])
     }),
     Object.keys(store.reviewSyncFailures).length ? h('button', { onClick: () => store.retryReviewSync() }, '重试修订同步') : null,
-  ]) }).mount('#app')
+  ]) }).use(pinia).use(i18n).mount('#app')
 }
 void initialize()

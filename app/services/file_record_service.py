@@ -1645,6 +1645,10 @@ def batch_update_segments(
             Segment.file_record_id == file_record_id,
             Segment.sentence_id.in_(list(updates_by_sentence_id.keys())),
         )
+        # 修订锁不覆盖后台重复句 worker。锁后刷新权限预读的 ORM 实例再验版本。
+        .order_by(Segment.id.asc())
+        .with_for_update(of=Segment)
+        .populate_existing()
         .all()
     )
     file_record = db.query(FileRecord).filter(FileRecord.id == file_record_id).first()

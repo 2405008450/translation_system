@@ -1,10 +1,12 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_JWT_SECRET_KEY = "change-me-in-production"
 DEFAULT_ALIGNMENT_REVIEW_MODEL = "google/gemini-4-argon"
+GOOGLE_API = "https://generativelanguage.googleapis.com/v1beta"
+GOOGLE_OPENAI_URL = f"{GOOGLE_API}/openai"
 
 
 class Settings(BaseSettings):
@@ -83,9 +85,12 @@ class Settings(BaseSettings):
     deepseek_api_key: str | None = None
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-chat"
-    openrouter_api_key: str | None = None
+    google_direct: bool = False
+    google_cloud_api_key: str | None = Field(default=None, repr=False)
+    openrouter_api_key: str | None = Field(default=None, repr=False)
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "google/gemini-4-hydrogen"
+    tavily_api_key: str | None = Field(default=None, repr=False)
     entity_web_domains: str = "gov.hk,gov.mo,gov.cn,un.org,who.int,europa.eu"
     entity_web_max_terms: int = 20
     online_term_search_engine: str = "auto"
@@ -109,7 +114,7 @@ class Settings(BaseSettings):
     spelling_grammar_qa_auto_schedule: bool = False
     # LLM settings for reference analysis.
     reference_llm_provider: str = "openrouter"
-    reference_llm_api_key: str | None = None
+    reference_llm_api_key: str | None = Field(default=None, repr=False)
     reference_llm_model: str = "google/gemini-3.5-flash"
     reference_llm_base_url: str = "https://openrouter.ai/api/v1"
     # 双文档对齐的可选跨语言语义证据。未配置或调用失败时自动退回纯程序 DP。
@@ -251,6 +256,7 @@ class Settings(BaseSettings):
     tm_vector_weight: float = 0.35
     tm_fuzzy_match_batch_size: int = 50
     tm_match_statement_timeout_ms: int = 45000
+    workbench_match_statement_timeout_ms: int = Field(default=4000, ge=1)
     tm_batch_snapshot_enabled: bool = True
     tm_batch_snapshot_min_queries: int = Field(default=100, ge=1)
     tm_batch_snapshot_max_entries: int = Field(default=1000000, ge=1)
@@ -302,6 +308,20 @@ class Settings(BaseSettings):
     translation_review_web_allow_domains: list[str] = Field(default_factory=list)
     translation_review_web_search_custom_url: str | None = None
     translation_review_web_search_custom_api_key: str | None = None
+
+    @model_validator(mode="after")
+    def configure_google_direct(self):
+        # 保留已有任务和前端的 provider ID，密钥和官方地址必须一起切换。
+        if self.google_direct:
+            if not self.google_cloud_api_key:
+                raise ValueError("GOOGLE_DIRECT requires GOOGLE_CLOUD_API_KEY")
+            self.openrouter_api_key = self.reference_llm_api_key = self.google_cloud_api_key
+            self.openrouter_base_url = self.reference_llm_base_url = GOOGLE_OPENAI_URL
+            self.reference_llm_model = self.reference_llm_model.removeprefix("google/")
+            if not self.alignment_embedding_api_key:
+                self.alignment_embedding_base_url = GOOGLE_OPENAI_URL
+                self.alignment_embedding_model = self.alignment_embedding_model.removeprefix("google/")
+        return self
 
 
 @lru_cache

@@ -3,6 +3,7 @@ export interface NameEvent {
   items?: Array<{
     source_text: string
     target_text?: string
+    origin?: 'live' | 'library' | 'project'
     source_url?: string
     target_url?: string
     evidence?: string

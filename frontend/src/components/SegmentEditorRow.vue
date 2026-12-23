@@ -2,6 +2,7 @@
 import { CheckSquare2, Copy, CornerDownLeft, Link2, Link2Off, Square } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from 'vue'
 
+import SegmentNameSources from './SegmentNameSources.vue'
 import InteractiveDiffText from './InteractiveDiffText.vue'
 
 import { getSegmentSourceMeta, getSegmentStatusMeta } from '../constants/status'
@@ -1862,7 +1863,10 @@ function redoEditorChange() {
   return true
 }
 
+let blurAfterComposition = false
+
 function handleFocus() {
+  blurAfterComposition = false
   isFocused.value = true
   editorDirtySinceFocus.value = false
   targetTextAtFocus.value = getTargetStateText()
@@ -1872,6 +1876,11 @@ function handleFocus() {
 }
 
 function handleBlur() {
+  // 部分输入法先触发 blur，等组合结束再序列化，防止候选词被旧状态覆盖。
+  if (isComposing.value) {
+    blurAfterComposition = true
+    return
+  }
   clearRevisionRerenderTimer()
   cacheTargetSelectionFromDom()
   const wasEdited = editorDirtySinceFocus.value
@@ -2139,7 +2148,7 @@ function handleKeydown(event: KeyboardEvent) {
     return
   }
 
-  if (event.key === 'Enter' && (event.isComposing || isComposing.value)) {
+  if (event.isComposing || event.keyCode === 229 || isComposing.value) {
     event.stopPropagation()
     return
   }
@@ -2187,13 +2196,28 @@ function handleKeydown(event: KeyboardEvent) {
   }
 }
 
-function handleInput() {
+function handleInput(event?: Event) {
   if (!editorRef.value) return
   if (isApplyingHistory.value) return
   if (isComposing.value) return
+  // Chromium 删除最后一个字符会留下占位 <br>；只处理删除操作，保留用户主动换行。
+  const editor = editorRef.value
+  if ((event as InputEvent | undefined)?.inputType?.startsWith('delete')
+      && editor.childNodes.length === 1 && editor.firstChild?.nodeName === 'BR') {
+    editor.replaceChildren()
+  }
   clearRevisionRerenderTimer()
   editorDirtySinceFocus.value = true
   cacheTargetSelectionFromDom()
+
+  // 无格式的纯文本输入无需遍历两次 DOM 或做 HTML 转义。
+  if (!editorRef.value.childElementCount && !hasExplicitTargetHtmlOverride() && !hasExplicitPlainFormatRequest()) {
+    const text = editorRef.value.textContent || ''
+    if (text === getTargetStateText()) return
+    setLocalEditorEcho(text, null)
+    emit('update', segmentKey.value, text)
+    return
+  }
 
   // 检查是否有格式标签
   const cleanHtml = serializeEditorContentWithFormat(editorRef.value)
@@ -2332,6 +2356,10 @@ function handleCompositionEnd() {
   handleInput()
   scheduleRevisionRerender()
   compositionSnapshotRecorded.value = false
+  if (blurAfterComposition) {
+    blurAfterComposition = false
+    handleBlur()
+  }
 }
 
 function handlePaste(event: ClipboardEvent) {
@@ -3330,6 +3358,12 @@ watch(
       <span v-if="showSourceTag" class="segment-row__compact-tag" :class="sourceClass" :title="sourceTitle">
         {{ compactSourceLabel }}
       </span>
+      <SegmentNameSources
+        v-if="segment.official_name_sources?.length"
+        :items="segment.official_name_sources"
+        :source="segment.source_text"
+        :target="proofreadingTargetText"
+      />
       <span
         v-if="hasPendingRevision"
         class="segment-row__compact-tag segment-row__tag--revision"

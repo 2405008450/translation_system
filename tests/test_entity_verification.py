@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.routers import api
@@ -124,11 +125,11 @@ def test_html_and_defaults(setup):
     assert asyncio.run(collect([TASK])) == [{"stage": "unavailable"}]
 
 
-@pytest.mark.parametrize("mode", ["on", "off", "failed", "cancel"])
+@pytest.mark.parametrize("mode", ["on", "off", "failed", "cancel", "tavily", "limited"])
 def test_stream(monkeypatch, setup, mode):
     _, chat, *_ = setup
     for key, value in {
-        "get_file_record_model": SimpleNamespace(collection_id=None),
+        "get_file_record_model": SimpleNamespace(collection_id=None, project_id=None),
         "_require_file_record_work_access": None, "ensure_file_record_write_allowed": None,
         "_resolve_file_record_language_pair": ("zh-CN", "en-US"), "validate_provider_choice": [],
         "_resolve_llm_guidelines": "", "_load_file_record_glossary_base_ids": [],
@@ -142,12 +143,18 @@ def test_stream(monkeypatch, setup, mode):
         if False:
             yield None
     monkeypatch.setattr(api, "iter_batch_translate", translate)
+    search = AsyncMock(return_value=[{"url": URL, "content": QUOTE}])
+    monkeypatch.setattr(ev, "_tavily_search", search)
+    if mode == "limited":
+        search.side_effect = ev.TavilyRateLimited()
     if mode == "failed":
         chat.side_effect = RuntimeError()
     async def run():
         request = SimpleNamespace(is_disconnected=AsyncMock(return_value=mode == "cancel"))
         response = await api.llm_translate_file_record(
-            uuid4(), request, api.LLMTranslateRequest(verify_official_names=mode != "off"),
+            uuid4(), request, api.LLMTranslateRequest(
+                verify_official_names=mode != "off",
+                name_search_provider="tavily" if mode in ("tavily", "limited", "off") else "openrouter"),
             MagicMock(), SimpleNamespace(id=uuid4()), operation_token=None)
         return [event async for chunk in response.body_iterator for event in api._parse_sse_events(chunk)]
     events = asyncio.run(run())
@@ -155,7 +162,8 @@ def test_stream(monkeypatch, setup, mode):
         assert not prepared and not chat.called
         return
     assert events[-1][0] == "complete"
-    assert bool(prepared[0].glossary_matches) == (mode == "on")
+    assert bool(prepared[0].glossary_matches) == (mode in ("on", "tavily"))
+    assert search.await_count == int(mode in ("tavily", "limited"))
     if mode == "off":
         assert not chat.called
     if mode == "failed":
@@ -181,8 +189,90 @@ def test_background_report_preserves_run_options(monkeypatch):
     for fn in ("_pretranslation_task_cancel_requested", "_touch_pretranslation_task_heartbeat",
                "_update_pretranslation_task"):
         monkeypatch.setattr(api, fn, MagicMock(return_value=False))
-    asyncio.run(api._run_pretranslation_llm_stage(uuid4(), {"use_llm": True, "verify_official_names": True}))
+    asyncio.run(api._run_pretranslation_llm_stage(uuid4(), {"use_llm": True, "verify_official_names": True, "name_search_provider": "tavily"}))
     assert translate.call_args.args[2].verify_official_names
+    assert translate.call_args.args[2].name_search_provider == "tavily"
     saved = json.loads(run.options_json)
     assert saved["use_llm"]
     assert saved["official_name_reports"][str(task.file_record_id)][0]["items"][0]["source_text"] == NAME
+
+
+async def collect_tavily(tasks):
+    return [event async for event in ev.verify_names(
+        tasks, "zh-CN", "en-US", "deepseek", "deepseek-chat", "user", "tavily")]
+
+
+@pytest.mark.parametrize("key", [None, "test-token"])
+def test_tavily_search_and_official_evidence(setup, monkeypatch, key):
+    settings, chat, _, lookup = setup
+    settings.tavily_api_key = key
+    settings.openrouter_api_key = None
+    lookup.annotations.clear()
+    post = AsyncMock(return_value=httpx.Response(200, request=httpx.Request("POST", "https://api.tavily.com/search"),
+        json={"results": [{"url": "https://gov.hk.example.org/", "content": "untrusted"},
+                          {"url": URL, "content": QUOTE}]}))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    items = asyncio.run(collect_tavily([TASK]))[-2]["items"]
+    assert items[0]["status"] == "verified"
+    assert ev.apply_verified([TASK], items)[0].glossary_matches[0].target_text == TARGET
+    kwargs = post.call_args.kwargs
+    assert kwargs["headers"] == ({"Authorization": "Bearer test-token"} if key else {"X-Tavily-Access-Mode": "keyless"})
+    assert kwargs["json"]["query"] == NAME and kwargs["json"]["include_domains"] == ["gov.hk"]
+    assert TASK.source_text not in str(kwargs)
+    assert "untrusted" not in str(chat.call_args)
+    assert chat.call_args.kwargs["provider"] == "deepseek" and "tools" not in chat.call_args.kwargs
+    ev._read_page.assert_awaited_once_with(URL)
+
+
+def test_tavily_rate_limit_stops_later_batches(setup, monkeypatch):
+    settings, chat, *_ = setup
+    settings.tavily_api_key = None
+    names = ["示例部门甲", "示例部门乙", "示例部门丙", "示例部门丁"]
+    chat.side_effect = [completion([dict(source_text=name, domain="gov.hk") for name in names])]
+    post = AsyncMock(return_value=httpx.Response(429))
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    tasks = [replace(TASK, source_text=name) for name in names]
+    events = asyncio.run(collect_tavily(tasks))
+    items = [item for event in events for item in event.get("items", [])]
+    assert len(items) == 4 and all(i["status"] == "rate_limited" for i in items)
+    assert post.await_count == 3 and chat.await_count == 1
+    assert ev.apply_verified(tasks, items) == tasks and not ev._cache
+
+
+@pytest.mark.parametrize("url", [URL, "https://www.eeb.gov.hk/invented"])
+def test_tavily_requires_original_page_and_search_url(setup, monkeypatch, url):
+    monkeypatch.setattr(ev, "_tavily_search", AsyncMock(return_value=[{"url": url, "content": QUOTE}]))
+    ev._read_page.return_value = "No bilingual evidence"
+    items = asyncio.run(collect_tavily([TASK]))[-2]["items"]
+    assert items[0]["status"] == "unverified"
+    assert ev._read_page.await_count == int(url == URL)
+
+
+def test_attribution_is_per_segment_and_preserves_layout():
+    proof = dict(status="verified", source_text=NAME, target_text=TARGET, evidence=QUOTE,
+                 source_url=URL, origin="library")
+    ref = dict(status="unverified", source_text="其他部门", candidates=[dict(url=URL, title="官网")])
+    other = replace(TASK, sentence_id="2", source_text="其他部门")
+    known = replace(TASK, sentence_id="3", glossary_matches=[GlossaryMatch(uuid4(), "user", NAME, "custom")])
+    sources = {}
+    updated = ev.apply_verified([TASK, other, known, replace(TASK, sentence_id="4", should_translate=False)],
+                                [proof, ref], sources)
+    assert sources == {"1": [proof], "2": [ref]}
+    assert not updated[1].glossary_matches and updated[2].glossary_matches == known.glossary_matches
+    seg = SimpleNamespace(source_text=NAME, segment_metadata='{"source_layout_text":"keep"}')
+    assert ev.save_name_sources(seg, sources["1"]) == [proof]
+    assert json.loads(seg.segment_metadata)["official_name_sources"] == [proof]
+    assert ev.save_name_sources(seg, []) == []
+    assert json.loads(seg.segment_metadata) == {"source_layout_text": "keep"}
+    seg.segment_metadata = "broken"
+    assert ev.save_name_sources(seg, sources["1"]) == [] and seg.segment_metadata == "broken"
+
+
+def test_unverified_sources_exclude_page_content(setup, monkeypatch):
+    monkeypatch.setattr(ev, "_tavily_search", AsyncMock(return_value=[
+        {"url": URL, "title": "Reference", "content": "never store this snippet"}]))
+    ev._read_page.return_value = "unrelated"
+    item = asyncio.run(collect_tavily([TASK]))[-2]["items"][0]
+    assert item["status"] == "unverified"
+    assert item["candidates"] == [{"url": URL, "title": "Reference"}]
+    assert "never store" not in str(item)

@@ -1464,6 +1464,9 @@ def document_statistics_match_timeout(db: Session):
 
 
 def _apply_match_statement_timeout(db: Session) -> None:
+    # 交互式请求已经在精确匹配前设置了更短的事务级限时。
+    if getattr(db, "info", {}).get("workbench_match_timeout"):
+        return
     timeout_ms = getattr(db, "info", {}).get("document_statistics_tm_timeout_ms")
     if timeout_ms is None:
         timeout_ms = _get_match_statement_timeout_ms()
@@ -1629,6 +1632,7 @@ def get_tm_candidates_for_text(
     source_language: str | None = None,
     target_language: str | None = None,
     top_n: int = TM_CANDIDATES_LIMIT,
+    exact_fallback: list[TMMatchCandidate] | None = None,
 ) -> list[TMMatchCandidate]:
     """获取单个文本的TM匹配候选列表"""
     if collection_ids is not None and len(collection_ids) == 0:
@@ -1687,6 +1691,11 @@ def get_tm_candidates_for_text(
             created_at=exact_match.created_at.isoformat() if exact_match.created_at else None,
             updated_at=exact_match.updated_at.isoformat() if exact_match.updated_at else None,
         ))
+
+    if exact_fallback is not None:
+        exact_fallback.extend(candidates[:top_n])
+    if len(candidates) >= top_n:
+        return candidates[:top_n]
 
     # 对于短文本，降低模糊匹配阈值以获得更多候选
     effective_threshold = similarity_threshold

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { googleDirect } from '../constants/provider'
 import { computed, h, ref, useId } from 'vue'
 import { NSelect, type SelectOption, type SelectProps } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
@@ -27,6 +28,7 @@ const accessibleName = computed(() => props.ariaLabel || t('projectDetail.preTra
 function priceText(modelId: string) {
   if (!modelId) return t('llm.pricing.defaultModel')
   if (modelId === 'deepseek/deepseek-chat' || modelId === 'deepseek-chat') return t('llm.pricing.directProvider')
+  if (googleDirect) return 'Google Gemini API'
   const price = openRouterModelPricing[modelId]
   return price
     ? t('llm.pricing.rate', { input: price.input, output: price.output })
@@ -86,7 +88,7 @@ const themeOverrides: SelectProps['themeOverrides'] = {
     @update:value="emit('update:modelValue', String($event))"
     @keydown.esc.stop
   >
-    <template #action>
+    <template v-if="!googleDirect" #action>
       <div class="llm-model-select__footnote">
         <span>{{ t('llm.pricing.note') }}</span>
         <a :href="LLM_PRICING_SOURCE_URL" target="_blank" rel="noopener noreferrer">

@@ -7,6 +7,7 @@ services:
       dockerfile: Dockerfile
       args:
         APP_VERSION: ${APP_VERSION:-}
+        VITE_GOOGLE_DIRECT: ${GOOGLE_DIRECT:-false}
     image: ai-translation-system:latest
     container_name: ai-translation-app
     env_file:

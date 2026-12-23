@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { providerLabel } from '../constants/provider'
 import { Bot, Loader2 } from 'lucide-vue-next'
 import { computed, reactive, ref, watch } from 'vue'
 import { generateProofreadingBatch } from '../api/proofreading'
@@ -127,8 +128,8 @@ function handleProviderChange() {
 
 function providerDescription(provider: ProofreadingProvider) {
   if (provider === 'deepseek') return '固定使用 DeepSeek Chat，不自动切换其他提供方。'
-  if (provider === 'openrouter') return '通过 OpenRouter 使用指定模型。'
-  return '自动模式优先 DeepSeek Chat；请求失败时回退到 OpenRouter。'
+  if (provider === 'openrouter') return `通过 ${providerLabel} 使用指定模型。`
+  return `自动模式优先 DeepSeek Chat；请求失败时回退到 ${providerLabel}。`
 }
 
 watch(() => props.open, (isOpen) => {
@@ -218,7 +219,7 @@ async function submitBatchProofreading() {
           >
             <option value="auto">自动（优先 DeepSeek，失败回退）</option>
             <option value="deepseek">DeepSeek</option>
-            <option value="openrouter">OpenRouter</option>
+            <option value="openrouter">{{ providerLabel }}</option>
           </select>
         </label>
         <label class="field">

@@ -12,7 +12,7 @@ from typing import AsyncIterator, Callable, Literal
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-from app.config import Settings, get_settings
+from app.config import GOOGLE_API, GOOGLE_OPENAI_URL, Settings, get_settings
 from app.services.language_pairs import LANGUAGE_LABELS
 from app.services.normalizer import build_source_hash, normalize_text
 from app.services.glossary_matcher import GlossaryMatch
@@ -363,6 +363,8 @@ def _resolve_provider_model(
     settings: Settings,
 ) -> ProviderConfig | None:
     if provider.name == "openrouter":
+        if provider.base_url == GOOGLE_OPENAI_URL and not selected_model.removeprefix("google/").startswith("gemini-"):
+            return None
         return ProviderConfig(
             name=provider.name,
             api_key=provider.api_key,
@@ -376,6 +378,8 @@ def _resolve_provider_model(
             # OpenRouter 的版本化模型 ID 不等于 DeepSeek 直连模型名。
             if direct_model not in {"deepseek-chat", "deepseek-reasoner", settings.deepseek_model}:
                 return None
+        elif selected_model.startswith("gemini-"):
+            return None
         elif "/" not in selected_model:
             direct_model = selected_model
         else:
@@ -652,6 +656,56 @@ async def _translate_single_task(
     raise LLMRequestError(str(last_error) if last_error else "LLM 请求失败。")
 
 
+async def _google_search(client, api_key: str, payload: dict, tools: list[dict], timeout: float) -> dict:
+    """Gemini's OpenAI endpoint does not accept built-in Google Search tools."""
+    if client is None or not any(t.get("type") == "openrouter:web_search" for t in tools):
+        raise LLMConfigurationError("Google 联网检索需要 httpx 和搜索工具。")
+    instructions = []
+    contents = []
+    for message in payload["messages"]:
+        if message["role"] == "system":
+            instructions.append(message["content"])
+        else:
+            contents.append({
+                "role": "model" if message["role"] == "assistant" else "user",
+                "parts": [{"text": message["content"]}],
+            })
+    domains = sorted({d for t in tools for d in t.get("parameters", {}).get("allowed_domains", [])})
+    if domains:
+        instructions.append("Only cite sources from these domains: " + ", ".join(domains))
+    body = {
+        "contents": contents,
+        "tools": [{"google_search": {}}],
+        "generationConfig": {"temperature": payload["temperature"]},
+    }
+    if instructions:
+        body["systemInstruction"] = {"parts": [{"text": "\n".join(instructions)}]}
+    try:
+        response = await asyncio.wait_for(client.post(
+            f"{GOOGLE_API}/models/{payload['model']}:generateContent",
+            headers={"x-goog-api-key": api_key}, json=body,
+        ), timeout=timeout)
+    except (httpx.RequestError, asyncio.TimeoutError) as exc:
+        raise LLMRequestError("Google Search 请求失败。") from exc
+    if response.is_error:
+        raise LLMRequestError(f"Google Search HTTP {response.status_code}", status_code=response.status_code)
+    candidate = (response.json().get("candidates") or [{}])[0]
+    parts = candidate.get("content", {}).get("parts", [])
+    content = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if not content:
+        raise LLMRequestError("Google Search 未返回结果。")
+    metadata = candidate.get("groundingMetadata", {})
+    return {
+        "content": content,
+        "annotations": [
+            {"type": "url_citation", "url_citation": {"url": web["uri"], "title": web.get("title", "")}}
+            for chunk in metadata.get("groundingChunks", [])
+            if (web := chunk.get("web")) and web.get("uri")
+        ],
+        "web_search_requests": len(metadata.get("webSearchQueries", [])),
+    }
+
+
 async def _request_translation(
     client: "httpx.AsyncClient" | None,
     provider: ProviderConfig,
@@ -673,6 +727,13 @@ async def _request_translation(
         payload["response_format"] = response_format
     # openrouter:web_search 是 OpenRouter 专属能力，只向 openrouter provider 发送；
     # 向其他 provider（deepseek / openai 等）发送会导致 400 Invalid Request。
+    google = provider.base_url == GOOGLE_OPENAI_URL
+    if google:
+        payload["model"] = payload["model"].removeprefix("google/")
+        if not re.fullmatch(r"gemini-[a-zA-Z0-9.-]+", payload["model"]):
+            raise LLMConfigurationError("Google 直连仅支持 Gemini 模型。")
+        if tools:
+            return await _google_search(client, provider.api_key, payload, tools, timeout_seconds)
     if tools and provider.name == "openrouter":
         payload["tools"] = tools
     if extra_body and provider.name == "openrouter":
@@ -681,7 +742,7 @@ async def _request_translation(
         "Authorization": f"Bearer {provider.api_key}",
         "Content-Type": "application/json",
     }
-    if provider.name == "openrouter":
+    if provider.name == "openrouter" and not google:
         headers["HTTP-Referer"] = "AI Translation System"
         headers["X-Title"] = "AI Translation System"
 

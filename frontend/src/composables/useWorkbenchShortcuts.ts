@@ -61,6 +61,7 @@ function isSegmentEditorTarget(target: EventTarget | null) {
 
 export function useWorkbenchShortcuts(handlers: WorkbenchShortcutHandlers) {
   function onKeydown(event: KeyboardEvent) {
+    if (event.isComposing || event.keyCode === 229) return
     const ctrlOrMeta = event.ctrlKey || event.metaKey
     const key = event.key.toLowerCase()
     const editableTarget = isEditableTarget(event.target)

@@ -108,6 +108,18 @@ class TMCandidatesEndpointTests(unittest.TestCase):
             self.assertEqual(raised.exception.status_code, status)
         self.matcher.assert_not_called()
 
+    def test_fuzzy_timeout_preserves_completed_exact_match(self):
+        from app.schemas import TMMatchCandidate
+
+        def timeout(**kwargs):
+            kwargs["exact_fallback"].append(TMMatchCandidate(source_text="Source", target_text="译文", score=1.0))
+            raise OperationalError("select", {}, Exception("statement timeout"))
+
+        self.matcher.side_effect = timeout
+        response = self.lookup()
+        self.assertTrue(response["timed_out"])
+        self.assertEqual(response["candidates"][0]["target_text"], "译文")
+
     def test_tm_candidate_statement_timeout_returns_degraded_empty_result(self):
         db = _FakeDb(self.segment)
         self.matcher.side_effect = OperationalError(

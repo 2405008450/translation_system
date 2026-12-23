@@ -1,3 +1,4 @@
+import { providerLabel } from '../constants/provider'
 export default {
   common: {
     brand: '信实翻译项目管理一体化系统',
@@ -784,7 +785,7 @@ export default {
         hint: '项目固定细则会自动带入；可导入 Markdown/TXT 细则作为仓库模板复用，手动输入只在本次预翻译中生效。',
         providers: {
           deepseek: 'DeepSeek',
-          openrouter: 'OpenRouter',
+          openrouter: providerLabel,
           auto: '自动选择',
         },
         scopes: {
@@ -880,7 +881,7 @@ export default {
       modelConfig: '提取设置',
       modelCompareHint: '最多选择两个模型进行对比。',
       modelLimit: '最多只能选择两个模型',
-      customModelPlaceholder: '自定义 OpenRouter 模型 ID',
+      customModelPlaceholder: `自定义 ${providerLabel} 模型 ID`,
       addModel: '加入模型',
       promptLabel: '行业与应用场景提示词',
       promptPlaceholder: '例如：本文是新能源汽车电池管理系统维修手册，面向售后工程师，重点提取零部件、故障码、诊断流程和软件功能术语。',
@@ -1242,7 +1243,7 @@ export default {
         enableHint: '开启后，导出 PPTX 时会用视觉模型检测因翻译变长导致的文字溢出并自动调整；关闭则保持原始导出。仅对 .pptx 生效。',
         modeLabel: '调整模式',
         modelLabel: '视觉模型',
-        modelHint: '统一通过 OpenRouter 调用，请从下列多模态模型中选择。',
+        modelHint: `统一通过 ${providerLabel} 调用，请从下列多模态模型中选择。`,
         modes: {
           model_scale: '仅缩字号（最安全）',
           shrink: '框不动·缩字号',
@@ -1760,8 +1761,17 @@ export default {
       source: 'OpenRouter 报价 · 更新于 {date}',
     },
     names: {
+      searchProvider: '搜索服务',
+      sources: {
+        badge: '来源', title: '专名检索来源', close: '关闭', single: '官网原文',
+        source: '原文网页', target: '译文网页', unused: '当前译文未匹配此译名',
+        candidate: '候选网页，未核实译名', checked: '核实时间', open: '点击查看网页和证据',
+      },
+      origin: { live: '本次联网查询', library: '复用官方专名库', project: '复用本项目核查结果' },
+      tavilyHint: '优先复用官方专名库。未命中的公开专名会发送给 Tavily，可能产生额外费用。官网核实的译名与公开证据会保存并跨项目复用。',
+      rate_limited: 'Tavily 已限流，本次跳过该专名。',
       label: '联网核查专名',
-      hint: '提取的公开专名将发送至 OpenRouter 联网查询，可能产生额外费用。仅有官网双语证据的译名会用于本次翻译。',
+      hint: `提取的公开专名将发送至 ${providerLabel} 联网查询，可能产生额外费用。仅有官网双语证据的译名会用于本次翻译。`,
       report: '核查报告 {count}/{total}',
       progress: '正在核查专名 {current}/{total}',
       limit: '已达核查上限，可能有遗漏。',
@@ -1815,7 +1825,7 @@ export default {
         description: '按当前配置自动选择可用模型。',
       },
       openrouter: {
-        description: '使用 OpenRouter 提供的模型。',
+        description: `使用 ${providerLabel} 提供的模型。`,
       },
     },
   },

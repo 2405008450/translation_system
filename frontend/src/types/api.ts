@@ -526,7 +526,20 @@ export interface ProjectSyncOrigin {
   last_modified_by?: User | null
 }
 
+export interface OfficialNameSource {
+  source_text: string
+  target_text?: string
+  status: 'verified' | 'unverified'
+  origin?: 'live' | 'library' | 'project'
+  source_url?: string
+  target_url?: string
+  evidence?: string
+  verified_at?: string
+  candidates?: { title: string, url: string }[]
+}
+
 export interface Segment {
+  official_name_sources?: OfficialNameSource[]
   review_sync_enabled?: boolean
   review_sync_group_id?: string | null
   id: string
@@ -1750,6 +1763,7 @@ export interface SegmentUpdatePayload {
   track_revision?: boolean
   base_version?: number | null
   confirm?: boolean
+  sync_on_blur?: boolean
   /** 合并视图模式：该 dirty 条目归属的文件 id（前端分组保存用，后端 PUT 忽略） */
   file_record_id?: string
 }

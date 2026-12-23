@@ -10,6 +10,7 @@ COPY frontend/package*.json ./
 RUN npm ci
 
 COPY frontend/ ./
+ARG VITE_GOOGLE_DIRECT=false
 RUN npm run build
 
 WORKDIR /build/psd_runtime

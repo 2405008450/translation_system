@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { providerLabel } from '../constants/provider'
 import {
   previewMergeProofreading, startMergeProofreading, listMergeProofreadingRuns,
   cancelMergeProofreadingRun, getMergeProofreadingExportReadiness,
@@ -65,7 +66,7 @@ import {
 } from 'lucide-vue-next'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, type ComponentPublicInstance } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 
 import OfficialNameReport from '../components/OfficialNameReport.vue'
 import Modal from '../components/base/Modal.vue'
@@ -529,8 +530,8 @@ const proofreadingModelLabel = computed(() => {
     return `${context.actual_provider || '默认提供方'} / ${context.actual_model || '默认模型'}`
   }
   if (context.provider === 'deepseek') return `DeepSeek / ${context.model || 'deepseek-chat'}`
-  if (context.provider === 'openrouter') return `OpenRouter / ${context.model || '默认模型'}`
-  return '自动：优先 DeepSeek Chat，失败回退 OpenRouter'
+  if (context.provider === 'openrouter') return `${providerLabel} / ${context.model || '默认模型'}`
+  return `自动：优先 DeepSeek Chat，失败回退 ${providerLabel}`
 })
 const proofreadingExportButtonLabel = computed(() => {
   if (proofreadingExporting.value) {
@@ -592,8 +593,8 @@ function handleProofreadingProviderChange() {
 
 function proofreadingProviderDescription(provider: ProofreadingProvider) {
   if (provider === 'deepseek') return '固定使用 DeepSeek Chat，不自动切换其他提供方。'
-  if (provider === 'openrouter') return '通过 OpenRouter 使用指定模型。'
-  return '自动模式优先 DeepSeek Chat；请求失败时回退到 OpenRouter。'
+  if (provider === 'openrouter') return `通过 ${providerLabel} 使用指定模型。`
+  return `自动模式优先 DeepSeek Chat；请求失败时回退到 ${providerLabel}。`
 }
 
 function openProofreadingGenerateDialog() {
@@ -4313,7 +4314,7 @@ async function applyMatchResultByIndex(index: number) {
   try {
     const { data } = await getSegmentTMCandidates(fileRecordId, segmentId, collectionIds)
     if (!isRequestCurrent()) return
-    if (data.timed_out) {
+    if (data.timed_out && !data.candidates?.[index]) {
       toast.warn('记忆库匹配超时。')
       return
     }
@@ -4765,7 +4766,7 @@ function updateSegmentTarget(
     return
   }
   // sentenceId 在合并模式下是复合键；按 key 查找句段
-  const segment = segmentStore.segments.find((item) => segmentKeyOf(item) === sentenceId)
+  const segment = segmentStore.segments[segmentStore.getSegmentIndex(sentenceId)]
   if (segment && !segment.can_write) {
     toast.warn('当前流程阶段无编辑权限')
     return
@@ -8152,6 +8153,10 @@ async function deleteAlignmentPairInWorkbench() {
 }
 
 function handleSegmentTargetBlurCommit(sentenceId: string) {
+  if (isAlignmentWorkbench.value) {
+    void flushAlignmentTextPatches()
+    return
+  }
   void segmentStore.syncBlurredSegment(sentenceId)
 }
 
@@ -10101,20 +10106,11 @@ function handleSegmentSourceActivate(sentenceId: string) {
   segmentStore.setActiveSentence(sentenceId)
 }
 
-watch(() => props.id, () => {
+watch([() => props.id, () => props.mergeViewId], () => {
   proofreadingTMSelections.clear()
   if (props.mergeViewId) {
     void loadMergeViewTask()
   } else {
-    void loadTask()
-  }
-})
-
-watch(() => props.mergeViewId, () => {
-  proofreadingTMSelections.clear()
-  if (props.mergeViewId) {
-    void loadMergeViewTask()
-  } else if (props.id) {
     void loadTask()
   }
 })
@@ -10247,8 +10243,27 @@ function handleWorkbenchFullscreenChange() {
   handleResize()
 }
 
+function flushWorkbenchInBackground() {
+  if (isAlignmentWorkbench.value) void flushAlignmentTextPatches()
+  else if (segmentStore.dirtyCount) void segmentStore.syncToBackend()
+}
+
+function handleWorkbenchVisibility() {
+  if (document.hidden) flushWorkbenchInBackground()
+  else void segmentStore.pollSegmentChanges()
+}
+
+function warnAboutUnsavedChanges(event: BeforeUnloadEvent) {
+  if (!segmentStore.dirtyCount && !segmentStore.saving && !pendingAlignmentTextPatches.size && !alignmentTextSavePromises.size) return
+  event.preventDefault()
+  event.returnValue = true
+}
+
 onMounted(() => {
   window.addEventListener('resize', handleResize)
+  window.addEventListener('blur', flushWorkbenchInBackground)
+  window.addEventListener('beforeunload', warnAboutUnsavedChanges)
+  document.addEventListener('visibilitychange', handleWorkbenchVisibility)
   document.addEventListener('click', handleClickOutside)
   document.addEventListener('selectionchange', handleSelectionChange)
   document.addEventListener('fullscreenchange', handleWorkbenchFullscreenChange)
@@ -10275,6 +10290,9 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(segmentEditorScrollbarFrame)
   }
   window.removeEventListener('resize', handleResize)
+  window.removeEventListener('blur', flushWorkbenchInBackground)
+  window.removeEventListener('beforeunload', warnAboutUnsavedChanges)
+  document.removeEventListener('visibilitychange', handleWorkbenchVisibility)
   document.removeEventListener('click', handleClickOutside)
   document.removeEventListener('selectionchange', handleSelectionChange)
   document.removeEventListener('fullscreenchange', handleWorkbenchFullscreenChange)
@@ -10282,15 +10300,18 @@ onBeforeUnmount(() => {
   clearExportPollTimer()
   clearProofreadingGenerationPollTimer()
   commentStore.stopPolling()
+  segmentStore.stopWorkbenchRequests()
 })
 
-onBeforeRouteLeave(async () => {
-  commentStore.stopPolling()
-  if (isAlignmentWorkbench.value) {
-    await flushAlignmentTextPatches()
-  }
-  await syncPendingWorkbenchEdits()
+async function saveBeforeNavigation() {
+  if (isAlignmentWorkbench.value) return flushAlignmentTextPatches()
+  return syncPendingWorkbenchEdits()
+}
+
+onBeforeRouteUpdate((to, from) => {
+  if (to.path !== from.path) return saveBeforeNavigation()
 })
+onBeforeRouteLeave(saveBeforeNavigation)
 </script>
 
 <template>
@@ -14266,7 +14287,7 @@ onBeforeRouteLeave(async () => {
             >
               <option value="auto">自动（优先 DeepSeek，失败回退）</option>
               <option value="deepseek">DeepSeek</option>
-              <option value="openrouter">OpenRouter</option>
+              <option value="openrouter">{{ providerLabel }}</option>
             </select>
           </label>
           <label class="field">

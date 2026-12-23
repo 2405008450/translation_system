@@ -19,12 +19,11 @@ export interface ExportStyleSettings {
 
 export const PPTX_LAYOUT_MODES: PptxLayoutMode[] = ['model_scale', 'shrink', 'both', 'expand']
 
-// 视觉复核仅走 OpenRouter，模型固定为以下几个（均支持多模态）。
+import { googleDirect } from '../constants/provider'
 export const PPTX_LAYOUT_VLM_MODELS = [
   'google/gemini-3.1-pro-preview',
   'google/gemini-3.6-flash',
-  'anthropic/claude-sonnet-5',
-  'anthropic/claude-fable-5',
+  ...(googleDirect ? [] : ['anthropic/claude-sonnet-5', 'anthropic/claude-fable-5']),
 ] as const
 
 export const DEFAULT_PPTX_LAYOUT_VLM_MODEL = PPTX_LAYOUT_VLM_MODELS[0]

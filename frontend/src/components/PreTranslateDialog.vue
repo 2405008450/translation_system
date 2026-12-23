@@ -18,6 +18,7 @@ import type {
   TermBase,
   TMCollection,
 } from '../types/api'
+import { providerLabel } from '../constants/provider'
 import OfficialNameReport from './OfficialNameReport.vue'
 import { consumeLLMStream, type NameEvent } from '../utils/llmStream'
 import { isProgressComplete } from '../utils/progress'
@@ -161,6 +162,7 @@ const llmProvider = ref<LLMProvider>('openrouter')
 const llmModel = ref(defaultLLMModelId)
 const llmTranslationUnit = ref<LLMTranslationUnit>('sentence')
 const verifyOfficialNames = ref(false)
+const nameSearchProvider = ref<'tavily' | 'openrouter'>('tavily')
 const nameReports = ref<Record<string, NameEvent[]>>({})
 const llmTranslationScenario = ref<LLMTranslationScenario>('standard')
 const llmGuidelines = ref('')
@@ -1229,6 +1231,7 @@ async function runLLMForFile(fileId: string, completedActions: number, actionCou
         temporary_prompt: llmGuidelines.value,
         translation_unit: llmTranslationUnit.value,
         verify_official_names: verifyOfficialNames.value,
+        name_search_provider: nameSearchProvider.value,
         translation_scenario: llmTranslationScenario.value,
         glossary_base_ids: useGlossary.value ? selectedGlossaryBaseIds.value : [],
       }),
@@ -1561,6 +1564,7 @@ async function startPreTranslateTaskRun() {
       llm_model: llmModel.value || null,
       llm_translation_unit: llmTranslationUnit.value,
       verify_official_names: verifyOfficialNames.value,
+      name_search_provider: nameSearchProvider.value,
       llm_translation_scenario: llmTranslationScenario.value,
       guideline_template_id: selectedGuidelineTemplateId.value || null,
       temporary_prompt: llmGuidelines.value,
@@ -2131,7 +2135,15 @@ onBeforeUnmount(() => {
         </div>
         <label class="hint-text">
           <input v-model="verifyOfficialNames" type="checkbox" :disabled="running || !useLlm" />
-          {{ t('llm.names.label') }} · {{ t('llm.names.hint') }}
+          {{ t('llm.names.label') }}
+        </label>
+        <label v-if="verifyOfficialNames" class="field field--full">
+          <span class="field__label">{{ t('llm.names.searchProvider') }}</span>
+          <select v-model="nameSearchProvider" class="field__control" :disabled="running || !useLlm">
+            <option value="tavily">Tavily</option>
+            <option value="openrouter">{{ providerLabel }}</option>
+          </select>
+          <span class="field__note">{{ t(nameSearchProvider === 'tavily' ? 'llm.names.tavilyHint' : 'llm.names.hint') }}</span>
         </label>
         <p v-if="llmTranslationScenario === 'mixed'" class="hint-text" role="note">{{ t('llm.scenario.mixedHint') }}</p>
         <label class="field field--full">

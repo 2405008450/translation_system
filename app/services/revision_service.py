@@ -22,9 +22,9 @@ REVISION_STATUS_VALUES = {"pending", "accepted", "rejected"}
 REVISION_RESOLVED_STATUS_VALUES = {"accepted", "rejected"}
 
 
-def revisions_table_exists() -> bool:
+def revisions_table_exists(db: Session | None = None) -> bool:
     try:
-        return inspect(engine).has_table(SegmentRevision.__tablename__)
+        return inspect(db.connection() if db is not None else engine).has_table(SegmentRevision.__tablename__)
     except SQLAlchemyError as exc:
         raise HTTPException(
             status_code=503,
@@ -32,8 +32,8 @@ def revisions_table_exists() -> bool:
         ) from exc
 
 
-def require_revisions_table() -> None:
-    if not revisions_table_exists():
+def require_revisions_table(db: Session) -> None:
+    if not revisions_table_exists(db):
         raise HTTPException(status_code=503, detail=REVISIONS_TABLE_MISSING_MESSAGE)
 
 
@@ -64,7 +64,7 @@ def list_revisions(
     sentence_id: str | None = None,
     sentence_ids: list[str] | None = None,
 ) -> list[SegmentRevision]:
-    require_revisions_table()
+    require_revisions_table(db)
     query = (
         db.query(SegmentRevision)
         .options(
@@ -219,7 +219,7 @@ def batch_reject_revisions(
 
 
 def get_revision_or_404(db: Session, revision_id: UUID) -> SegmentRevision:
-    require_revisions_table()
+    require_revisions_table(db)
     revision = (
         db.query(SegmentRevision)
         .options(
@@ -293,7 +293,7 @@ def _batch_resolve_revisions(
     current_user: User,
 ) -> int:
     normalized_status = _normalize_resolved_status(next_status)
-    require_revisions_table()
+    require_revisions_table(db)
 
     pending_revisions = (
         db.query(SegmentRevision)

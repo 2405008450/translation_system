@@ -10,10 +10,10 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from time import perf_counter
+from time import monotonic, perf_counter
 from uuid import UUID
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -35,6 +35,7 @@ PROJECT_SYNC_OUTBOX_BATCH_SIZE = 50
 PROJECT_SYNC_OUTBOX_MAX_BATCHES_PER_RUN = 20
 PROJECT_SYNC_OUTBOX_MAX_ATTEMPTS = 5
 PROJECT_SYNC_OUTBOX_COMPLETED_RETENTION = timedelta(days=7)
+_next_prune_at = 0.0
 PROJECT_SYNC_OUTBOX_PROCESSING_LEASE = timedelta(minutes=5)
 PROJECT_SYNC_TRIGGER_CONFIRMED = "confirmed"
 PROJECT_SYNC_TRIGGER_BLUR = "blur"
@@ -97,6 +98,7 @@ def enqueue_project_segment_sync(
     segments: list[Segment],
     current_user: User | None = None,
     trigger_kind: str = PROJECT_SYNC_TRIGGER_CONFIRMED,
+    blur_sentence_ids: set[str] | None = None,
 ) -> int:
     """把句段的同步任务合并写入 outbox；须与业务改动同事务提交。"""
     if file_record.project_id is None:
@@ -105,7 +107,16 @@ def enqueue_project_segment_sync(
         raise ValueError(f"unsupported project sync trigger: {trigger_kind}")
     if trigger_kind == PROJECT_SYNC_TRIGGER_BLUR and not project_sync_blur_enabled_for_project(file_record.project_id):
         return 0
-    eligible = select_segments_for_project_sync(segments, trigger_kind=trigger_kind)
+    # 同批保存可能同时有确认和失焦。一次有序 upsert 避免两个事务反向获取锁。
+    blur_ids = set()
+    if blur_sentence_ids and project_sync_blur_enabled_for_project(file_record.project_id):
+        blur_ids = {seg.sentence_id for seg in segments if seg.sentence_id in blur_sentence_ids
+                    and seg.source == "manual" and seg.status != "confirmed"}
+    eligible = select_segments_for_project_sync(
+        [seg for seg in segments if seg.sentence_id in blur_ids], trigger_kind=PROJECT_SYNC_TRIGGER_BLUR,
+    ) + select_segments_for_project_sync(
+        [seg for seg in segments if seg.sentence_id not in blur_ids], trigger_kind=trigger_kind,
+    )
     if not eligible:
         return 0
 
@@ -126,7 +137,7 @@ def enqueue_project_segment_sync(
             "source_file_record_id": file_record.id,
             "source_segment_id": segment.id,
             "source_version": int(segment.version or 1),
-            "trigger_kind": trigger_kind,
+            "trigger_kind": PROJECT_SYNC_TRIGGER_BLUR if segment.sentence_id in blur_ids else trigger_kind,
             "generation": 1,
             "requested_by_id": current_user.id if current_user else None,
             "status": "pending",
@@ -202,7 +213,13 @@ def _claim_project_sync_outbox_rows(
         db.query(ProjectSegmentSyncOutbox)
         .filter(
             or_(
-                ProjectSegmentSyncOutbox.status == "pending",
+                and_(
+                    ProjectSegmentSyncOutbox.status == "pending",
+                    or_(
+                        ProjectSegmentSyncOutbox.attempt_count == 0,
+                        ProjectSegmentSyncOutbox.updated_at < claimed_at - timedelta(seconds=2),
+                    ),
+                ),
                 and_(
                     ProjectSegmentSyncOutbox.status == "processing",
                     ProjectSegmentSyncOutbox.updated_at < stale_before,
@@ -250,6 +267,7 @@ def _claim_filter(db: Session, claim: _ProjectSyncOutboxClaim):
         ProjectSegmentSyncOutbox.id == claim.id,
         ProjectSegmentSyncOutbox.status == "processing",
         ProjectSegmentSyncOutbox.generation == claim.generation,
+        ProjectSegmentSyncOutbox.updated_at == claim.claimed_at,
     )
 
 
@@ -260,6 +278,7 @@ def process_project_sync_outbox(db: Session, *, batch_size: int = PROJECT_SYNC_O
         return 0
 
     affected_file_ids: set[UUID] = set()
+    last_publish = perf_counter()
     for claim in claims:
         # enqueue 的 upsert 会把 processing 重新置为 pending。若认领后又有新事件，
         # 跳过旧快照，让下一轮按最新来源重新处理，避免覆盖新任务状态。
@@ -270,6 +289,9 @@ def process_project_sync_outbox(db: Session, *, batch_size: int = PROJECT_SYNC_O
         started_at = perf_counter()
         savepoint = None
         try:
+            if db.get_bind().dialect.name == "postgresql":
+                # 热点留到下一轮重试，不阻塞后续 hash，也不跳过部分目标。
+                db.execute(text("SET LOCAL lock_timeout = '750ms'"))
             current_user = (
                 db.query(User).filter(User.id == claim.requested_by_id).first()
                 if claim.requested_by_id is not None
@@ -325,6 +347,10 @@ def process_project_sync_outbox(db: Session, *, batch_size: int = PROJECT_SYNC_O
             db.commit()
 
             affected_file_ids.update(summary.affected_file_ids)
+            if affected_file_ids and perf_counter() - last_publish >= 0.25:
+                publish_segment_changes(affected_file_ids.copy())
+                affected_file_ids.clear()
+                last_publish = perf_counter()
             logger.info(
                 "project sync outbox processed project=%s hash=%s trigger=%s generation=%s "
                 "queue_ms=%s duration_ms=%s filled=%s updated=%s protected=%s stale_sources=%s conflicts=%s",
@@ -391,14 +417,21 @@ def _prune_completed_outbox_rows(db: Session) -> None:
 def run_project_sync_outbox_once() -> None:
     """后台 worker 入口：循环消费直到清空或达到批次上限。"""
     from app.services.review_sync import run_review_sync_once
-    run_review_sync_once()
+    global _next_prune_at
+    try:
+        run_review_sync_once()
+    except Exception:
+        logger.exception("review sync run failed")
     with SessionLocal() as db:
         try:
             for _ in range(PROJECT_SYNC_OUTBOX_MAX_BATCHES_PER_RUN):
                 processed = process_project_sync_outbox(db)
                 if processed < PROJECT_SYNC_OUTBOX_BATCH_SIZE:
                     break
-            _prune_completed_outbox_rows(db)
+            # 清理历史记录不应在每次输入唤醒或空闲巡检时全表扫描。
+            if monotonic() >= _next_prune_at:
+                _prune_completed_outbox_rows(db)
+                _next_prune_at = monotonic() + 3600
             pool = engine.pool
             if all(hasattr(pool, name) for name in ("size", "checkedout", "overflow")):
                 logger.info(

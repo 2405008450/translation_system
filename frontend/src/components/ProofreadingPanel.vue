@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { providerLabel } from '../constants/provider'
 import { Bot, CheckCircle2, ChevronDown, Download, ExternalLink, FileSpreadsheet, FileText, Loader2, MessageSquareText, Pause, Play, Settings2, Trash2, Upload } from 'lucide-vue-next'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
@@ -144,8 +145,8 @@ function handleProviderChange(batch: ProofreadingBatch) {
 
 function providerDescription(provider: ProofreadingProvider) {
   if (provider === 'deepseek') return '固定使用 DeepSeek Chat，不自动切换其他提供方。'
-  if (provider === 'openrouter') return '通过 OpenRouter 使用指定模型。'
-  return '自动模式优先 DeepSeek Chat；请求失败时回退到 OpenRouter。'
+  if (provider === 'openrouter') return `通过 ${providerLabel} 使用指定模型。`
+  return `自动模式优先 DeepSeek Chat；请求失败时回退到 ${providerLabel}。`
 }
 
 function batchActualModel(batch: ProofreadingBatch) {
@@ -811,7 +812,7 @@ defineExpose({ refreshBatches })
                 >
                   <option value="auto">自动（优先 DeepSeek，失败回退）</option>
                   <option value="deepseek">DeepSeek</option>
-                  <option value="openrouter">OpenRouter</option>
+                  <option value="openrouter">{{ providerLabel }}</option>
                 </select>
               </label>
               <label class="field">

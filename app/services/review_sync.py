@@ -219,6 +219,7 @@ def process_task(db: Session, task_id: UUID) -> dict | None:
     db.refresh(task)
     db.refresh(group)
     if task.status != "pending":
+        db.rollback()  # 另一 worker 已处理，立刻释放项目锁
         return None
     result = _summary()
     result["queue_delay_ms"] = max(0, int((datetime.now() - task.updated_at).total_seconds() * 1000))
@@ -311,6 +312,8 @@ def run_review_sync_once() -> None:
         ids = [row[0] for row in db.query(ReviewSyncTask.id).filter_by(status="pending").limit(100).all()]
         for task_id in ids:
             task = db.get(ReviewSyncTask, task_id)
+            if task is None:
+                continue
             generation = task.generation
             try:
                 process_task(db, task_id)
@@ -325,6 +328,8 @@ def run_review_sync_once() -> None:
                     task.status = "failed" if task.attempts >= 3 else "pending"
                     task.error = "修订同步失败，可重试；当前编辑已保留。"
                     db.commit()
+                else:
+                    db.rollback()
                 logger.exception("review sync failed task=%s generation=%s", task_id, generation)
 
 

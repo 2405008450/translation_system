@@ -1,3 +1,4 @@
+import { providerLabel } from '../constants/provider'
 import zhCN from './zh-CN'
 
 type LocaleNode = string | number | boolean | null | LocaleTree | LocaleNode[]
@@ -301,7 +302,7 @@ const overrides = {
         enableHint: 'When on, PPTX exports use a vision model to detect and fix text overflow caused by longer translations; when off, the original export is kept. Applies to .pptx only.',
         modeLabel: 'Adjustment mode',
         modelLabel: 'Vision model',
-        modelHint: 'Always called via OpenRouter; pick one of the multimodal models below.',
+        modelHint: `Always called via ${providerLabel}; pick one of the multimodal models below.`,
         modes: {
           model_scale: 'Shrink font only (safest)',
           shrink: 'Keep box · shrink font',
@@ -843,8 +844,17 @@ const overrides = {
       source: 'OpenRouter pricing · Updated {date}',
     },
     names: {
+      searchProvider: 'Search service',
+      sources: {
+        badge: 'Web', title: 'Name lookup sources', close: 'Close', single: 'Official page',
+        source: 'Source page', target: 'Target page', unused: 'Name not found in the current translation',
+        candidate: 'Search results only · Translation unverified', checked: 'Verified', open: 'Click to view pages and evidence',
+      },
+      origin: { live: 'Live lookup', library: 'Official name library', project: 'Project result' },
+      tavilyHint: 'The official name library is checked first. New public names are sent to Tavily and may incur charges. Verified translations and public evidence are saved for reuse across projects.',
+      rate_limited: 'Tavily rate limit reached. This name was skipped.',
       label: 'Verify names online',
-      hint: 'Extracted public names are sent to OpenRouter for search. Extra charges may apply. Only bilingual official evidence is used for this translation.',
+      hint: `Extracted public names are sent to ${providerLabel} for search. Extra charges may apply. Only bilingual official evidence is used for this translation.`,
       report: 'Verified {count}/{total}',
       progress: 'Checking names {current}/{total}',
       limit: 'Lookup limit reached. Some names may be missing.',
@@ -898,7 +908,7 @@ const overrides = {
         description: 'Automatically select an available model from the current configuration.',
       },
       openrouter: {
-        description: 'Use models provided by OpenRouter.',
+        description: `Use models provided by ${providerLabel}.`,
       },
     },
   },

@@ -1,3 +1,4 @@
+import { googleDirect, providerLabel } from '../constants/provider'
 import type { LLMProvider, LLMTranslateScope, LLMTranslationScenario } from '../types/api'
 import { translate } from '../i18n'
 
@@ -62,7 +63,7 @@ export const llmModelShortLabelMap: Record<string, string> = {
   'deepseek-chat': 'DeepSeek Chat',
 }
 
-export const llmModelOptions: LLMModelOption[] = [
+const allModels: LLMModelOption[] = [
   { id: 'google/gemini-4-neon', name: "Gemini 4 Neon", family: 'gemini', provider: 'openrouter' },
   { id: 'openai/gpt-6.2-sol-pro', name: "GPT-6.2 Sol Pro", family: 'gpt', provider: 'openrouter' },
   { id: 'openai/gpt-6.2-sol', name: "GPT-6.2 Sol", family: 'gpt', provider: 'openrouter' },
@@ -96,6 +97,10 @@ export const llmModelOptions: LLMModelOption[] = [
   { id: 'google/gemini-3-flash-preview', name: "Gemini 3 Flash Preview", family: 'gemini', provider: 'openrouter' },
   { id: 'deepseek/deepseek-chat', name: 'DeepSeek Chat（直连）', family: 'deepseek', provider: 'deepseek' },
 ]
+
+export const llmModelOptions = googleDirect
+  ? allModels.filter(item => item.family === 'gemini' || item.provider === 'deepseek')
+  : allModels
 
 export const llmScopeOptions: LLMOption<LLMTranslateScope>[] = [
   {
@@ -143,8 +148,8 @@ export const llmProviderOptions: LLMOption<LLMProvider>[] = [
   },
   {
     value: 'openrouter',
-    label: 'OpenRouter',
-    get description() { return translate('llm.provider.openrouter.description') },
+    label: providerLabel,
+    get description() { return googleDirect ? 'Google Gemini API' : translate('llm.provider.openrouter.description') },
   },
 ]
 

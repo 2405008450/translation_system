@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import or_
+from sqlalchemy import and_, func, or_, text
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -20,6 +21,7 @@ from app.services.automatic_numbering import (
 )
 from app.services.matcher import match_sentences_with_stats
 from app.services.normalizer import normalize_text
+from app.services.segment_events import publish_segment_changes
 from app.services.segment_status import apply_segment_status
 from app.services.tm_vector import sync_tm_embeddings
 from app.services.translation_memory_service import TMUpsertEntry, batch_upsert_tm_entries
@@ -120,6 +122,8 @@ def enqueue_confirmed_segments_for_auto_tm(
             existing.target_language = target_language
             existing.creator_id = current_user.id if current_user else existing.creator_id
             existing.status = "pending"
+            existing.attempt_count = 0
+            existing.processed_at = None
             existing.error_message = ""
             existing.last_enqueued_at = now
         else:
@@ -163,7 +167,7 @@ def run_auto_tm_background_once() -> None:
 def run_auto_tm_rematch_background_once() -> None:
     with SessionLocal() as db:
         try:
-            process_due_auto_tm_rematches(db, force=False)
+            process_due_auto_tm_rematches(db, force=True)
         except Exception:
             logger.exception("auto TM rematch background task failed")
 
@@ -171,7 +175,10 @@ def run_auto_tm_rematch_background_once() -> None:
 def process_auto_tm_outbox(db: Session, *, batch_size: int = AUTO_TM_BATCH_SIZE) -> int:
     query = (
         db.query(AutoTMOutbox)
-        .filter(AutoTMOutbox.status == "pending")
+        .filter(or_(
+            AutoTMOutbox.status == "pending",
+            and_(AutoTMOutbox.status == "processing", AutoTMOutbox.updated_at < datetime.now() - timedelta(minutes=10)),
+        ))
         .order_by(AutoTMOutbox.created_at.asc(), AutoTMOutbox.id.asc())
         .limit(batch_size)
     )
@@ -181,45 +188,62 @@ def process_auto_tm_outbox(db: Session, *, batch_size: int = AUTO_TM_BATCH_SIZE)
     if not rows:
         return 0
 
-    row_ids = [row.id for row in rows]
+    # 认领时保留纯数据快照，避免提交后再次逐条懒加载，或把新一代确认标为已处理。
+    claimed_at = datetime.now()
+    generations = {row.id: row.last_enqueued_at for row in rows}
+    entries = [
+        TMUpsertEntry(
+            collection_id=row.collection_id, source_text=row.source_text, target_text=row.target_text,
+            source_language=row.source_language, target_language=row.target_language, creator_id=row.creator_id,
+        )
+        for row in rows
+    ]
     for row in rows:
         row.status = "processing"
         row.attempt_count += 1
         row.error_message = ""
+        row.updated_at = claimed_at
     db.commit()
 
+    def owned_rows():
+        return (db.query(AutoTMOutbox).filter(
+            AutoTMOutbox.id.in_(generations.keys()), AutoTMOutbox.status == "processing",
+            AutoTMOutbox.updated_at == claimed_at,
+        ).order_by(AutoTMOutbox.id).with_for_update().populate_existing().all())
+
     try:
-        entries = [
-            TMUpsertEntry(
-                collection_id=row.collection_id,
-                source_text=row.source_text,
-                target_text=row.target_text,
-                source_language=row.source_language,
-                target_language=row.target_language,
-                creator_id=row.creator_id,
-            )
-            for row in rows
-        ]
         summary = batch_upsert_tm_entries(db, entries)
+        current = owned_rows()
+        if len(current) != len(entries) or any(row.last_enqueued_at != generations[row.id] for row in current):
+            # 批量 upsert 已经合并相同原文，不能只撤销其中一条。
+            db.rollback()
+            for row in owned_rows():
+                row.status = "pending"
+                row.attempt_count = max(0, row.attempt_count - 1)
+            db.commit()
+            return 0
         processed_at = datetime.now()
-        for row in rows:
+        for row in current:
             row.status = "completed"
             row.processed_at = processed_at
             row.error_message = ""
-
-        _register_rematch_work(db, rows)
+        _register_rematch_work(db, current)
         db.commit()
-        sync_tm_embeddings(db, summary.sync_rows or [])
-        return len(rows)
     except Exception as exc:
         db.rollback()
         logger.exception("auto TM outbox processing failed")
-        failed_rows = db.query(AutoTMOutbox).filter(AutoTMOutbox.id.in_(row_ids)).all()
-        for row in failed_rows:
+        for row in owned_rows():
             row.status = "failed" if row.attempt_count >= 3 else "pending"
             row.error_message = str(exc)[:2000]
         db.commit()
         return 0
+    # 向量补写失败不能把已提交的词条或新确认任务回退。
+    try:
+        sync_tm_embeddings(db, summary.sync_rows or [])
+    except Exception:
+        db.rollback()
+        logger.exception("auto TM embedding sync failed")
+    return len(entries)
 
 
 def process_due_auto_tm_rematches(db: Session, *, force: bool = False, max_files: int | None = None) -> int:
@@ -229,42 +253,49 @@ def process_due_auto_tm_rematches(db: Session, *, force: bool = False, max_files
     now = datetime.now()
     cutoff = now - _get_auto_tm_rematch_age(settings)
     count_threshold = _get_auto_tm_rematch_count_threshold(settings)
-    candidates = (
-        db.query(AutoTMRematchQueue)
-        .filter(AutoTMRematchQueue.status == "pending")
-        .order_by(AutoTMRematchQueue.first_pending_at.asc().nullsfirst(), AutoTMRematchQueue.id.asc())
-        .all()
+    # 仅提取到期 ID。每次只认领一个文件，避免多个 worker 重复跑同一份全文。
+    db.flush()
+    due = or_(
+        AutoTMRematchQueue.pending_entry_count >= count_threshold,
+        AutoTMRematchQueue.first_pending_at <= cutoff,
     )
-    due_queues = [
-        queue
-        for queue in candidates
-        if (
-            force
-            and (
-                int(queue.pending_entry_count or 0) > 0
-                or queue.first_pending_at is not None
-                or queue.last_pending_at is not None
-            )
-        )
-        or queue.pending_entry_count >= count_threshold
-        or (queue.first_pending_at is not None and queue.first_pending_at <= cutoff)
-    ]
+    if force:
+        due = or_(due, AutoTMRematchQueue.pending_entry_count > 0,
+                  AutoTMRematchQueue.first_pending_at.isnot(None), AutoTMRematchQueue.last_pending_at.isnot(None))
+    ready = or_(
+        and_(AutoTMRematchQueue.status == "pending", due),
+        and_(AutoTMRematchQueue.status == "running", AutoTMRematchQueue.updated_at < now - timedelta(hours=1)),
+    )
+    candidates = (db.query(AutoTMRematchQueue.id).filter(ready)
+                  .order_by(AutoTMRematchQueue.first_pending_at.asc().nullsfirst(), AutoTMRematchQueue.id.asc()))
     if max_files and max_files > 0:
-        due_queues = due_queues[:max_files]
+        candidates = candidates.limit(max_files)
     refreshed_count = 0
-    for queue in due_queues:
+    for (queue_id,) in candidates.all():
+        query = db.query(AutoTMRematchQueue).filter(AutoTMRematchQueue.id == queue_id)
+        queue = query.filter(ready).with_for_update(skip_locked=True).populate_existing().first()
+        if not queue:
+            continue
+        claimed_count = queue.pending_entry_count
+        file_id = queue.file_record_id
         queue.status = "running"
         queue.error_message = ""
+        queue.updated_at = datetime.now()
         db.commit()
         try:
             updated_count = refresh_unconfirmed_segment_matches(
-                db,
-                file_record_id=queue.file_record_id,
-                include_fuzzy=_get_auto_tm_rematch_enable_fuzzy(settings),
+                db, file_record_id=file_id, include_fuzzy=_get_auto_tm_rematch_enable_fuzzy(settings),
+                commit_chunks=True,
             )
-            queue.pending_entry_count = 0
-            queue.first_pending_at = None
-            queue.last_pending_at = None
+            queue = query.with_for_update().populate_existing().first()
+            if queue is None:
+                db.rollback()
+                continue
+            # 只消费认领时已有的工作，保留处理期间新入队的请求。
+            queue.pending_entry_count = max(0, queue.pending_entry_count - claimed_count)
+            if not queue.pending_entry_count:
+                queue.first_pending_at = None
+                queue.last_pending_at = None
             queue.last_processed_at = datetime.now()
             queue.status = "pending"
             queue.error_message = ""
@@ -272,11 +303,8 @@ def process_due_auto_tm_rematches(db: Session, *, force: bool = False, max_files
             refreshed_count += updated_count
         except Exception as exc:
             db.rollback()
-            queue = db.query(AutoTMRematchQueue).filter(AutoTMRematchQueue.id == queue.id).first()
-            if queue is not None:
-                queue.status = "pending"
-                queue.error_message = str(exc)[:2000]
-                db.commit()
+            query.update({"status": "pending", "error_message": str(exc)[:2000]}, synchronize_session=False)
+            db.commit()
             logger.exception("auto TM rematch refresh failed")
     return refreshed_count
 
@@ -288,6 +316,7 @@ def refresh_unconfirmed_segment_matches(
     collection_id: UUID | None = None,
     collection_ids: list[UUID] | None = None,
     include_fuzzy: bool | None = None,
+    commit_chunks: bool = False,
 ) -> int:
     settings = get_settings()
     file_record = db.query(FileRecord).filter(FileRecord.id == file_record_id).first()
@@ -323,30 +352,21 @@ def refresh_unconfirmed_segment_matches(
     chunk_size = _get_auto_tm_rematch_chunk_size(settings)
 
     updated_count = 0
-    offset = 0
+    last_id = None
     while True:
-        segments = (
-            db.query(Segment)
-            .filter(
-                Segment.file_record_id == file_record_id,
-                Segment.status != "confirmed",
-            )
-            .order_by(
-                Segment.block_index.asc(),
-                Segment.row_index.asc().nullsfirst(),
-                Segment.cell_index.asc().nullsfirst(),
-                Segment.sentence_id.asc(),
-            )
-            .offset(offset)
-            .limit(chunk_size)
-            .all()
+        query = db.query(Segment).filter(
+            Segment.file_record_id == file_record_id,
+            Segment.status != "confirmed",
         )
+        if last_id is not None:
+            query = query.filter(Segment.id > last_id)
+        segments = query.order_by(Segment.id).limit(chunk_size).all()
         if not segments:
             break
-
+        last_id = segments[-1].id
+        before_chunk = updated_count
         matchable = [segment for segment in segments if automatic_write_allowed(segment, entrypoint="auto_tm_selection")]
         if not matchable:
-            offset += chunk_size
             continue
         source_sentences = [segment.source_text for segment in matchable]
         auxiliary_sentences = [segment.display_text for segment in matchable]
@@ -361,12 +381,23 @@ def refresh_unconfirmed_segment_matches(
             include_fuzzy=include_fuzzy,
         )
 
-        for segment, match in zip(matchable, matches, strict=False):
-            loaded_version = int(segment.version or 1)
-            db.refresh(segment, with_for_update=True)
-            if not automatic_write_allowed(segment, entrypoint="auto_tm_rematch") or int(segment.version or 1) != loaded_version:
-                continue
-            if not include_fuzzy and match.status != "exact":
+        # 未命中时不加写锁；先做匹配，随后一次性按主键顺序锁定并校验版本。
+        pending = {
+            segment.id: (int(segment.version or 1), segment.source_text, match)
+            for segment, match in zip(matchable, matches, strict=False)
+            if include_fuzzy or match.status == "exact"
+        }
+        if not pending:
+            continue
+        if commit_chunks and db.get_bind().dialect.name == "postgresql":
+            db.execute(text("SET LOCAL lock_timeout = '1s'"))
+        locked = (db.query(Segment).filter(Segment.id.in_(pending.keys()), Segment.file_record_id == file_record_id)
+                  .order_by(Segment.id).with_for_update(of=Segment).populate_existing().all())
+        for segment in locked:
+            loaded_version, original_source, match = pending[segment.id]
+            if (segment.status == "confirmed" or int(segment.version or 1) != loaded_version
+                    or segment.source_text != original_source
+                    or not automatic_write_allowed(segment, entrypoint="auto_tm_rematch")):
                 continue
             before = (
                 segment.target_text,
@@ -427,7 +458,11 @@ def refresh_unconfirmed_segment_matches(
                 updated_count += 1
 
         db.flush()
-        offset += chunk_size
+        if commit_chunks:
+            # 只有队列消费者拥有事务；资源绑定接口仍由调用方原子提交。
+            db.commit()
+            if updated_count > before_chunk:
+                publish_segment_changes([file_record_id])
 
     return updated_count
 
@@ -437,7 +472,7 @@ def _register_rematch_work(db: Session, rows: list[AutoTMOutbox]) -> None:
     for row in rows:
         grouped[(row.file_record_id, row.collection_id)] = grouped.get((row.file_record_id, row.collection_id), 0) + 1
 
-    for (file_record_id, collection_id), count in grouped.items():
+    for (file_record_id, collection_id), count in sorted(grouped.items()):
         register_project_collection_rematch_work(
             db,
             collection_id=collection_id,
@@ -475,8 +510,8 @@ def register_project_collection_rematch_work(
         query = query.filter(FileRecord.id == source_file_record.id)
 
     queued_count = 0
-    for file_record in query.all():
-        if collection.id not in _load_file_record_collection_ids(file_record):
+    for file_record in query.order_by(FileRecord.id).all():
+        if file_record.tm_scope_mode != "language_pair_all" and collection.id not in _load_file_record_collection_ids(file_record):
             continue
         _upsert_rematch_queue(
             db,
@@ -534,6 +569,22 @@ def _upsert_rematch_queue(
     count: int,
 ) -> None:
     now = datetime.now()
+    if db.get_bind().dialect.name == "postgresql":
+        stmt = pg_insert(AutoTMRematchQueue).values(
+            file_record_id=file_record_id, collection_id=collection_id, pending_entry_count=count,
+            first_pending_at=now, last_pending_at=now,
+        )
+        db.execute(stmt.on_conflict_do_update(
+            index_elements=[AutoTMRematchQueue.file_record_id],
+            set_={
+                "collection_id": collection_id,
+                "pending_entry_count": AutoTMRematchQueue.pending_entry_count + count,
+                "first_pending_at": func.coalesce(AutoTMRematchQueue.first_pending_at, now),
+                "last_pending_at": now,
+                "updated_at": now,
+            },
+        ))
+        return
     queue = (
         db.query(AutoTMRematchQueue)
         .filter(AutoTMRematchQueue.file_record_id == file_record_id)
@@ -553,7 +604,6 @@ def _upsert_rematch_queue(
 
     queue.collection_id = collection_id
     queue.pending_entry_count = int(queue.pending_entry_count or 0) + count
-    queue.status = "pending"
     if queue.first_pending_at is None:
         queue.first_pending_at = now
     queue.last_pending_at = now

@@ -1067,7 +1067,7 @@ python scripts/rebuild_tm_embeddings.py --database-url "$env:DATABASE_URL" --bat
 16. **翻译规则来源**：可复用规则使用 UTF-8 Markdown；用户在工作台或预翻译中手动输入的内容只作为本次临时提示词。翻译内容校对读取的是 `projects.translation_rules` 规则文件。
 17. **资源类型区分**：TM 用于句段级记忆匹配；术语库用于译后术语一致性检查；词汇表用于 AI 预翻译上下文注入。
 18. **TM 检索范围**：`selected` 只检索选中的库；`language_pair_all` 按语言对覆盖所有库并避免超长 ID 列表。无论哪种范围，都必须先校验任务与资源语言对一致。
-19. **项目同步链路**：确认后的同源句段通过 `project_segment_sync_outbox` 异步传播；`PROJECT_SYNC_BLUR_PROJECT_IDS` 白名单项目还会在编辑单元格失焦且保存成功后，以源句段版本触发一次传播。同步只覆盖空值或未确认的 `none/llm/llm_review/tm/project_sync` 结果，人工稿、导入稿和已确认译文均受保护；Outbox 的 `generation` 阻止旧任务提交。`PROJECT_SYNC_CONFIRMED_ONLY` 仍只控制普通保存是否入队，默认保持开启。
+19. **项目同步链路**。编辑框失焦会立即保存。确认译文进入 `project_segment_sync_outbox`，同一项目和语言对的相同原文共享一个任务。未确认的普通译文只有在项目允许时才随失焦传播。修订组单独按基线、权限和版本处理。详见下方的工作台同步说明。
 20. **阶段进度口径**：项目页显示全流程汇总进度，工作台底栏显示活动句段所属阶段进度；接口写回后必须同步刷新 `workflow_progress`，不能只在首次加载文件时计算。
 21. **导入导出队列**：大文件导入、资源导出、文件导出、翻译内容校对优先走任务状态接口；生产建议使用 Redis + ARQ worker。
 22. **安全配置**：`.env` 不入库；`JWT_SECRET_KEY` 必须替换；LLM API Key、数据库密码等只放环境变量。
@@ -1090,3 +1090,36 @@ python scripts/rebuild_tm_embeddings.py --database-url "$env:DATABASE_URL" --bat
 - 为预翻译、翻译内容校对、多语种 Excel 校对、参考资料应用、合并视图、QA 和异步导出补充更多端到端测试。
 - 为引号转换工具补充单元测试和接口测试，并评估是否将外部工具移植说明、格式处理器进一步拆分为更清晰的模块。
 - 评估多语种 Excel 校对工作流对含公式/合并单元格工作簿的插列写回安全策略，必要时提供受控降级导出。
+
+## 工作台同步与队列排查
+
+### 保存和重复句传播
+
+- 普通输入停顿 1.5 秒后保存。编辑框失焦、窗口失焦或页面隐藏时提前提交，组合输入等待输入法确认。切换工作台任务或离开路由前会等待保存，失败时保留当前页。浏览器强制终止进程无法保证网络提交完成。
+- 编辑框失焦时，尚未提交的译文通过批量保存的 `sync_on_blur` 字段请求同步。服务端在同一事务写入版本和任务。已自动保存的句段使用带 `expected_version` 的独立接口。修订组使用单独的任务接口，按作者、原译文、源版本和目标权限重新校验。
+- `PROJECT_SYNC_CONFIRMED_ONLY=true` 时，常规自动保存仅为已确认译文入队。`PROJECT_SYNC_BLUR_PROJECT_IDS` 控制失焦时传播未确认译文的项目范围，留空关闭，逗号分隔项目 UUID 可灰度启用，`*` 允许全部项目。关闭失焦传播不影响保存。同步跳过已关闭关联、受保护、已确认和有人工或导入译文的目标，以及待处理修订组。
+- 单文件工作台用 SSE 通知拉取增量，重连后补拉一次。请求中的通知会合并成下一轮。合并视图每 4 秒检查当前页的句段 UUID 和版本，保存后短时补查。跨文件定位采用文件 ID 和句段编号，序号展示沿用合并页的全局顺序。
+- TM 与术语查询会取消过时请求。交互查询单条 PostgreSQL 语句默认上限为 `WORKBENCH_MATCH_STATEMENT_TIMEOUT_MS=4000`，若 `TM_MATCH_STATEMENT_TIMEOUT_MS` 是更小的正数则采用该值。模糊查询超时后仍可用已取得的精确候选。此限制不改变批量预翻译和统计任务的超时设置。
+
+### 部署和检查
+
+先更新 API 和 `segment-sync-worker`、`auto-tm-worker`，再更新工作台前端。沿用现有表和索引，无新增迁移。使用 ARQ 时，两个 worker 分别每 5 秒和 30 秒补查队列。检查 `project sync outbox processed` 日志中的 `queue_ms` 和 `duration_ms`，可区分等待认领与执行耗时。热点句段的锁等待上限为 750 毫秒，失败会回滚整组，最多尝试 5 次。自动 TM 重匹配按块提交，处理期间新增的工作保留在队列。
+
+在目标数据库可用下列只读查询检查积压和阻塞。只在出现积压时结合 worker 日志排查，不要直接清空队列。
+
+```sql
+SELECT status, count(*) AS jobs, min(last_enqueued_at) AS oldest_enqueue
+FROM project_segment_sync_outbox
+WHERE status IN ('pending', 'processing', 'failed')
+GROUP BY status;
+
+SELECT status, count(*) AS files, min(first_pending_at) AS oldest_pending
+FROM auto_tm_rematch_queue
+WHERE pending_entry_count > 0 OR status = 'running'
+GROUP BY status;
+
+SELECT pid, application_name, now() - xact_start AS transaction_age,
+       wait_event, pg_blocking_pids(pid) AS blockers
+FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'Lock';
+```

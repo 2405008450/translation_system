@@ -130,6 +130,7 @@ type CandidateCacheEntry = {
   expiresAt: number
 }
 const tmCandidateCache = new Map<string, CandidateCacheEntry>()
+let candidateController: AbortController | null = null
 let candidateLoadTimer: number | null = null
 
 const termEntryById = computed(() => {
@@ -305,12 +306,14 @@ const tmCandidateQuery = computed(() => {
     segmentId,
     fileRecordId,
     collectionIds,
-    key: JSON.stringify([fileRecordId, segmentId, props.segment?.source_text, collectionIds]),
+    key: JSON.stringify([fileRecordId, props.segment?.source_text, collectionIds]),
   }
 })
 type TMCandidateQuery = typeof tmCandidateQuery.value
 
 function clearCandidateLoadTimer() {
+  candidateController?.abort()
+  candidateController = null
   if (candidateLoadTimer !== null) {
     window.clearTimeout(candidateLoadTimer)
     candidateLoadTimer = null
@@ -319,14 +322,17 @@ function clearCandidateLoadTimer() {
 
 async function loadTMCandidates(query: TMCandidateQuery, requestId: number) {
   try {
-    const { data } = await getSegmentTMCandidates(query.fileRecordId, query.segmentId, query.collectionIds)
+    candidateController = new AbortController()
+    const { data } = await getSegmentTMCandidates(query.fileRecordId, query.segmentId, query.collectionIds, candidateController.signal)
     if (requestId !== candidateRequestId) return
     if (data.timed_out) {
-      candidateError.value = '记忆库匹配超时。'
+      tmCandidates.value = data.candidates || []
+      candidateError.value = tmCandidates.value.length ? '模糊匹配超时，已显示精确匹配。' : '记忆库匹配超时。'
       return
     }
     const candidates = data.candidates || []
     tmCandidates.value = candidates
+    if (tmCandidateCache.size >= 100) tmCandidateCache.delete(tmCandidateCache.keys().next().value!)
     tmCandidateCache.set(query.key, {
       candidates,
       expiresAt: Date.now() + CANDIDATE_CACHE_TTL_MS,
@@ -907,7 +913,7 @@ defineExpose({
         @click="void loadTMCollections()"
       >重新加载记忆库</button>
     </section>
-    <div v-if="tmScopeEnabled && candidateError" class="match-panel__tm-error" role="status">
+    <div v-if="candidateError" class="match-panel__tm-error" role="status">
       <span>{{ candidateError }}</span>
       <button class="button button--sm" type="button" @click="refreshCurrentTMCandidates">重试匹配</button>
     </div>
@@ -953,7 +959,7 @@ defineExpose({
           </tbody>
         </table>
 
-        <div v-else-if="!tmScopeEnabled || !candidateError" class="match-summary-message">
+        <div v-else-if="!candidateError" class="match-summary-message">
           {{ t('matchPanel.noMatch') }}
         </div>
       </div>

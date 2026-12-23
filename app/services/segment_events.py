@@ -81,11 +81,13 @@ def publish_segment_changes(file_record_ids: Iterable[UUID | str]) -> None:
         return
     payload_ts = time.time()
     try:
+        pipeline = client.pipeline(transaction=False)
         for file_record_id in unique_ids:
-            client.publish(
+            pipeline.publish(
                 segment_event_channel(file_record_id),
                 json.dumps({"file_record_id": file_record_id, "ts": payload_ts}),
             )
+        pipeline.execute()
     except (RedisError, OSError) as exc:
         logger.debug("segment events publish failed: %s", exc)
 

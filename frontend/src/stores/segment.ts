@@ -43,7 +43,7 @@ const LIVE_SPELLING_IDLE_DELAY_MS = 400
 const LIVE_SPELLING_RETRY_DELAY_MS = 900
 const LIVE_SPELLING_FAILURE_COOLDOWN_MS = 30000
 const CHANGE_POLL_INTERVAL_MS = 10000
-const CHANGE_POLL_BURST_DELAYS_MS = [1200, 3000, 6000, 10000]
+const CHANGE_POLL_BURST_DELAYS_MS = [450, 1800]
 const SEGMENT_EVENT_RECONNECT_DELAY_MS = 15000
 const EXPORT_POLL_INTERVAL_MS = 1200
 const REVISION_TRACKING_STORAGE_KEY = 'workbench.revisionTrackingEnabled'
@@ -236,6 +236,8 @@ interface SegmentChangeResponse {
   file_record_id: string
   server_time: string
   next_cursor?: string
+  file_stats?: Record<string, SegmentStatusStats>
+  file_progress?: Record<string, WorkflowProgress[]>
   has_more?: boolean
   status_stats?: SegmentStatusStats | null
   workflow_progress?: WorkflowProgress[] | null
@@ -415,9 +417,7 @@ export const useSegmentStore = defineStore('segment', () => {
 
   function applyServerSegmentMetadata(segmentKey: string, remoteSegment: Segment) {
     const index = getSegmentIndex(segmentKey)
-    if (index === -1) {
-      return
-    }
+    if (index === -1 || segments.value[index].version > remoteSegment.version) return
     segments.value[index] = {
       ...segments.value[index],
       version: remoteSegment.version,
@@ -430,6 +430,7 @@ export const useSegmentStore = defineStore('segment', () => {
   const segmentIndexMap = new Map<string, number>()
   let syncTimer: number | null = null
   let syncPromise: Promise<boolean> | null = null
+  const blurEnabledByFile = new Map<string, boolean>()
   const blurSyncGenerationByKey = new Map<string, number>()
   const lastBlurSyncedVersionByKey = new Map<string, number>()
   const reviewSyncFailures = ref<Record<string, string>>({})
@@ -444,6 +445,8 @@ export const useSegmentStore = defineStore('segment', () => {
   let segmentEventGeneration = 0
   let changeCursor: string | null = null
   let pollingChanges = false
+  let pollRequested = false
+  let revisionRequest = 0
   let loadMorePromise: Promise<boolean> | null = null
   let pendingSegmentPageQuery: SegmentPageQuery | null = null
   let previewPromise: Promise<void> | null = null
@@ -544,20 +547,33 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   async function loadVisibleRevisions() {
+    const request = ++revisionRequest
     const epoch = reviewSyncEpoch
     const groups = new Map<string, string[]>()
     for (const segment of segments.value) {
       const fileId = fileRecordIdForSegment(segment) || fileRecord.value?.id
-      if (fileId) groups.set(fileId, [...(groups.get(fileId) || []), segment.sentence_id])
+      if (!fileId) continue
+      const ids = groups.get(fileId) || []
+      ids.push(segment.sentence_id)
+      groups.set(fileId, ids)
     }
-    const entries = await Promise.all([...groups].map(async ([fileId, ids]) => {
-      const { data } = await http.get<SegmentRevisionEntry[]>(`/file-records/${fileId}/revisions`, {
-        params: { 'sentence_ids[]': ids },
-      })
-      return data
-    }))
-    const all = entries.flat()
-    if (epoch !== reviewSyncEpoch) return []
+    const tasks = [...groups].flatMap(([fileId, ids]) => {
+      const chunks = []
+      for (let i = 0; i < ids.length; i += 80) chunks.push({ fileId, ids: ids.slice(i, i + 80) })
+      return chunks
+    })
+    const all: SegmentRevisionEntry[] = []
+    for (let i = 0; i < tasks.length; i += 3) {
+      if (epoch !== reviewSyncEpoch || request !== revisionRequest) return []
+      const entries = await Promise.all(tasks.slice(i, i + 3).map(async ({ fileId, ids }) => {
+        const { data } = await http.get<SegmentRevisionEntry[]>(`/file-records/${fileId}/revisions`, {
+          params: { 'sentence_ids[]': ids },
+        })
+        return data
+      }))
+      all.push(...entries.flat())
+    }
+    if (epoch !== reviewSyncEpoch || request !== revisionRequest) return []
     setRevisionEntries(all)
     for (const segment of segments.value) {
       const key = segmentKeyOf(segment)
@@ -625,13 +641,17 @@ export const useSegmentStore = defineStore('segment', () => {
             reviewSyncFailures.value = { ...reviewSyncFailures.value, [item.key]: data.error || '同步已取消，请保存最新内容后重试。' }
           }
         }
-        if (changed || mergeViewId.value) await refreshReviewState()
+        if (changed) await refreshReviewState()
+        if (!reviewSyncTasks.size && reviewSyncTimer !== null) {
+          window.clearInterval(reviewSyncTimer)
+          reviewSyncTimer = null
+        }
       } catch {
         // 网络恢复后继续查询持久化任务，不清除尚未确认完成的任务。
       } finally {
         reviewSyncPolling = false
       }
-    }, 3000)
+    }, 1000)
   }
 
   async function retryReviewSync() {
@@ -836,10 +856,14 @@ export const useSegmentStore = defineStore('segment', () => {
     }
 
     const previousSegment = segments.value[index]
+    if (previousSegment.id === nextSegment.id && previousSegment.version > nextSegment.version) return
+    if (mergeViewId.value && previousSegment.id === nextSegment.id) {
+      nextSegment = { ...nextSegment, display_index: previousSegment.display_index }
+    }
     segments.value[index] = nextSegment
     adjustSegmentStatusStats(previousSegment, nextSegment)
     if (activeSentenceId.value === segmentKeyOf(nextSegment)) {
-      activeSourceText.value = nextSegment.source_text || ''
+      if (activeSourceText.value !== nextSegment.source_text) setActiveSentence(activeSentenceId.value)
     }
     if (markPreview && previousSegment.target_text !== nextSegment.target_text) {
       markPreviewUpdate(segmentKeyOf(nextSegment), nextSegment.target_text || '')
@@ -1075,6 +1099,12 @@ export const useSegmentStore = defineStore('segment', () => {
 
   function startChangePolling() {
     stopChangePolling()
+    if (mergeViewId.value) {
+      changePollTimer = window.setInterval(() => {
+        if (!document.hidden) void pollSegmentChanges()
+      }, 4000)
+      return
+    }
     if (!fileRecord.value) {
       return
     }
@@ -1133,7 +1163,13 @@ export const useSegmentStore = defineStore('segment', () => {
       if (!response.ok || !response.body) {
         throw new Error(`segment event stream unavailable: ${response.status}`)
       }
+      if (controller.signal.aborted || generation !== segmentEventGeneration) return
       stopChangePollingFallback()
+      // 补齐加载页面至订阅成功（含重连）之间的空窗。
+      void pollSegmentChanges()
+      changePollTimer = window.setInterval(() => {
+        if (!document.hidden) void pollSegmentChanges()
+      }, 30000)
       const reader = response.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
@@ -1153,15 +1189,14 @@ export const useSegmentStore = defineStore('segment', () => {
           boundary = buffer.indexOf('\n\n')
         }
       }
-    } catch (error) {
-      if (!controller.signal.aborted && generation === segmentEventGeneration) {
-        startChangePollingFallback()
-      }
+    } catch {
+      // finally 统一启动轮询与重连。
     } finally {
       if (segmentEventAbortController === controller) {
         segmentEventAbortController = null
       }
       if (!controller.signal.aborted && generation === segmentEventGeneration) {
+        stopChangePollingFallback()
         startChangePollingFallback()
         scheduleSegmentEventReconnect(fileRecordId, generation)
       }
@@ -1177,12 +1212,22 @@ export const useSegmentStore = defineStore('segment', () => {
 
   function scheduleChangePollBurst() {
     clearChangePollBurstTimers()
-    if (!fileRecord.value) {
+    if (!fileRecord.value && !mergeViewId.value) {
       return
     }
     changePollBurstTimers = CHANGE_POLL_BURST_DELAYS_MS.map((delay) => window.setTimeout(() => {
       void pollSegmentChanges()
     }, delay))
+  }
+
+  function stopWorkbenchRequests() {
+    stopChangePolling()
+    cancelTermRequest()
+    clearLiveSpellingTimersAndRequest()
+    if (reviewSyncTimer !== null) window.clearInterval(reviewSyncTimer)
+    reviewSyncTimer = null
+    reviewSyncEpoch++
+    revisionRequest++
   }
 
   function stopChangePolling() {
@@ -1196,99 +1241,94 @@ export const useSegmentStore = defineStore('segment', () => {
     stopChangePollingFallback()
     clearChangePollBurstTimers()
     pollingChanges = false
+    pollRequested = false
   }
 
   async function pollSegmentChanges() {
-    if (!fileRecord.value || !changeCursor || pollingChanges) {
+    const fileId = fileRecord.value?.id
+    const viewId = mergeViewId.value
+    if (!viewId && (!fileId || !changeCursor)) return
+    if (pollingChanges) {
+      pollRequested = true
       return
     }
 
+    const generation = segmentEventGeneration
     pollingChanges = true
+    let refreshRevisions = false
     try {
-      const currentFileRecordId = fileRecord.value.id
-      // 轮询期间自动保存可能会完成并清空 dirtyEntries。这里只记录轮询发现的
-      // 版本推进和冲突，结束时再合并到最新状态，避免旧快照把已保存条目“复活”。
-      const dirtyBaseVersionBumps = new Map<string, number>()
-      const addedConflicts: Record<string, string> = {}
-      let conflictAdded = false
-      let hasMore = true
-      let pageGuard = 0
-
-      while (fileRecord.value && changeCursor && hasMore && pageGuard < 20) {
-        pageGuard += 1
-        const response: { data: SegmentChangeResponse } = await http.get<SegmentChangeResponse>(`/file-records/${currentFileRecordId}/segments/changes`, {
-          params: {
-            since: changeCursor,
-            limit: MAX_SEGMENT_PAGE_SIZE,
-          },
-        })
-        const data: SegmentChangeResponse = response.data
-
-        for (const remoteSegment of data.segments || []) {
-          const dirtyEntry = dirtyEntries.value[remoteSegment.sentence_id]
-          if (dirtyEntry) {
-            const baseVersion = Number(dirtyEntry.base_version || 0)
-            const remoteVersion = Number(remoteSegment.version || 1)
-            if (remoteVersion > baseVersion) {
-              if ((remoteSegment.target_text || '') === (dirtyEntry.target_text || '')) {
-                dirtyBaseVersionBumps.set(
-                  remoteSegment.sentence_id,
-                  Math.max(dirtyBaseVersionBumps.get(remoteSegment.sentence_id) || 0, remoteVersion),
-                )
-              } else if (isSensitiveRemoteConflict(
-                remoteSegment.source,
-                remoteSegment.last_modified_by_id,
-                dirtyEntry.source,
-              )) {
-                addedConflicts[remoteSegment.sentence_id] = remoteSegment.target_text || ''
-                conflictAdded = true
+      for (let page = 0; page < 20; page++) {
+        const cursor = changeCursor
+        const snapshot = segments.value
+        if (viewId && !snapshot.length) return
+        const { data }: { data: SegmentChangeResponse } = viewId
+          ? await http.post(`/merge-views/${viewId}/segments/changes`,
+              Object.fromEntries(snapshot.map(row => [row.id, row.version || 1])))
+          : await http.get(`/file-records/${fileId}/segments/changes`, {
+              params: { since: cursor, limit: MAX_SEGMENT_PAGE_SIZE },
+            })
+        if (generation !== segmentEventGeneration) return
+        if (snapshot !== segments.value || cursor !== changeCursor) {
+          pollRequested = true
+          return
+        }
+        const conflicts: Record<string, string> = {}
+        for (const remote of data.segments || []) {
+          const key = segmentKeyOf(remote)
+          const local = segments.value[getSegmentIndex(key)]
+          if (!local || local.id !== remote.id || local.version > remote.version) continue
+          const dirty = dirtyEntries.value[key]
+          if (dirty) {
+            // 即使服务端版本与编辑基线相同也不能用旧译文覆盖正在输入的本地内容。
+            if (remote.version > (dirty.base_version || 0)) {
+              if (remote.target_text !== dirty.target_text
+                  && isSensitiveRemoteConflict(remote.source, remote.last_modified_by_id, dirty.source)) {
+                conflicts[key] = remote.target_text || ''
               } else {
-                dirtyBaseVersionBumps.set(
-                  remoteSegment.sentence_id,
-                  Math.max(dirtyBaseVersionBumps.get(remoteSegment.sentence_id) || 0, remoteVersion),
-                )
+                bumpDirtyBaseVersion(dirtyEntries.value, key, remote.version)
               }
-              applyServerSegmentMetadata(remoteSegment.sentence_id, remoteSegment)
-              continue
+              applyServerSegmentMetadata(key, remote)
             }
+            continue
           }
-          applyServerSegment(remoteSegment)
+          if (local.version !== remote.version || local.target_text !== remote.target_text) refreshRevisions = true
+          applyServerSegment(remote)
         }
-        if (data.status_stats) {
-          setSegmentStatusStats(data.status_stats)
+        if (Object.keys(conflicts).length) {
+          conflictEntries.value = { ...conflictEntries.value, ...conflicts }
+          syncMessage.value = '检测到其他用户已更新同一句段，请确认后再保存本地修改。'
+          pushToast({ tone: 'warn', title: '发现协同冲突', message: '有句段已被其他用户更新，本地修改已保留。' })
         }
-        if (fileRecord.value?.id === currentFileRecordId && data.workflow_progress) {
-          fileRecord.value = {
-            ...fileRecord.value,
-            workflow_progress: data.workflow_progress,
+        if (viewId) {
+          if (mergeViewDetail.value && data.file_stats && Object.keys(data.file_stats).length) {
+            for (const file of mergeViewDetail.value.files) {
+              if (data.file_stats[file.id]) file.status_stats = data.file_stats[file.id]
+              if (data.file_progress?.[file.id]) file.workflow_progress = data.file_progress[file.id]
+            }
+            if (!dirtyCount.value) setSegmentStatusStats(buildMergeViewStatusStats(mergeViewDetail.value))
           }
+          break
         }
-        changeCursor = data.next_cursor || data.server_time || new Date().toISOString()
-        hasMore = Boolean(data.has_more)
+        if (data.status_stats && !dirtyCount.value) setSegmentStatusStats(data.status_stats)
+        if (fileRecord.value && data.workflow_progress) {
+          fileRecord.value = { ...fileRecord.value, workflow_progress: data.workflow_progress }
+        }
+        changeCursor = data.next_cursor || data.server_time || cursor
+        if (!data.has_more || changeCursor === cursor) break
+        if (page === 19) pollRequested = true
       }
-
-      await loadVisibleRevisions()
-      const latestDirtyEntries = { ...dirtyEntries.value }
-      for (const [sentenceId, version] of dirtyBaseVersionBumps) {
-        bumpDirtyBaseVersion(latestDirtyEntries, sentenceId, version)
-      }
-      dirtyEntries.value = latestDirtyEntries
-      conflictEntries.value = {
-        ...conflictEntries.value,
-        ...addedConflicts,
-      }
-      if (conflictAdded) {
-        syncMessage.value = '检测到其他用户已更新同一句段，请确认后再保存本地修改。'
-        pushToast({
-          tone: 'warn',
-          title: '发现协同冲突',
-          message: '有句段已被其他用户更新，本地修改已保留。',
-        })
-      }
+      if (refreshRevisions) void loadVisibleRevisions().catch(() => {})
     } catch {
-      // 增量同步失败不打断当前编辑，下一轮继续尝试。
+      // 增量请求失败后仍保留原游标，下一次通知或补偿轮询重试。
+      if (generation === segmentEventGeneration && !viewId) startChangePollingFallback()
     } finally {
-      pollingChanges = false
+      if (generation === segmentEventGeneration) {
+        pollingChanges = false
+        if (pollRequested) {
+          pollRequested = false
+          void pollSegmentChanges()
+        }
+      }
     }
   }
 
@@ -1314,6 +1354,7 @@ export const useSegmentStore = defineStore('segment', () => {
 
   async function loadRevisions(fileRecordId: string, query: SegmentPageQuery = {}) {
     if (mergeViewId.value) return loadVisibleRevisions()
+    const request = ++revisionRequest
     if (!segments.value.length) {
       setRevisionEntries([])
       return []
@@ -1321,7 +1362,7 @@ export const useSegmentStore = defineStore('segment', () => {
     const { data } = await http.get<SegmentRevisionEntry[]>(`/file-records/${fileRecordId}/revisions`, {
       params: buildSegmentWindowParams(query),
     })
-    setRevisionEntries(data)
+    if (request === revisionRequest) setRevisionEntries(data)
     return data
   }
 
@@ -1363,18 +1404,16 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   function resetState() {
-    reviewSyncEpoch += 1
-    if (reviewSyncTimer !== null) window.clearInterval(reviewSyncTimer)
-    reviewSyncTimer = null
+    stopWorkbenchRequests()
+    termCache.clear()
+    termMatchesMap.value = {}
+    blurEnabledByFile.clear()
     reviewSyncTasks.clear()
     reviewSyncFailures.value = {}
     if (syncTimer !== null) {
       window.clearTimeout(syncTimer)
       syncTimer = null
     }
-    stopChangePolling()
-    clearLiveSpellingTimersAndRequest()
-
     fileRecord.value = null
     resetSegments()
     resetPreviewState()
@@ -1491,8 +1530,8 @@ export const useSegmentStore = defineStore('segment', () => {
       mergeViewGroups.value = page.groups
       changeCursor = page.change_cursor || page.server_time || new Date().toISOString()
       resetSegments(page.segments)
+      startChangePolling()
       await loadVisibleRevisions()
-      startReviewSyncPolling()
       // 自动激活首个句段
       if (segments.value[0]) {
         setActiveSentence(segmentKeyOf(segments.value[0]))
@@ -1534,8 +1573,8 @@ export const useSegmentStore = defineStore('segment', () => {
       changeCursor = page.change_cursor || page.server_time || changeCursor
       resetSegments(page.segments)
       await loadVisibleRevisions()
-      if (segments.value[0] && !activeSentenceId.value) {
-        setActiveSentence(segmentKeyOf(segments.value[0]))
+      if (!activeSentenceId.value || getSegmentIndex(activeSentenceId.value) < 0) {
+        setActiveSentence(segments.value[0] ? segmentKeyOf(segments.value[0]) : null)
       }
     } finally {
       loading.value = false
@@ -1782,6 +1821,10 @@ export const useSegmentStore = defineStore('segment', () => {
     ) {
       return
     }
+    // 重新编辑使上一次尚在等待保存响应的失焦处理失效。
+    if (blurSyncGenerationByKey.has(segmentKey)) {
+      blurSyncGenerationByKey.set(segmentKey, blurSyncGenerationByKey.get(segmentKey)! + 1)
+    }
     if (revisionTrackingEnabled.value) {
       upsertLocalRevisionDraft(segment, targetText)
     }
@@ -1842,6 +1885,7 @@ export const useSegmentStore = defineStore('segment', () => {
       source_html: null,
     }
     segments.value[index] = nextSegment
+    if (activeSentenceId.value === segmentKey) setActiveSentence(segmentKey)
 
     // 合并模式按激活句段所属文件路由；单文件走 fileRecord.id
     const fileId = mergeViewId.value
@@ -1852,12 +1896,21 @@ export const useSegmentStore = defineStore('segment', () => {
     }
     // 直接同步到后端
     try {
-      await http.put(`/file-records/${fileId}/segments/${segment.sentence_id}/source`, {
+      const { data } = await http.put<{ version?: number }>(`/file-records/${fileId}/segments/${segment.sentence_id}/source`, {
         source_text: sourceText,
       })
+      const current = segments.value[index]
+      if (current?.id === segment.id && current.source_text === sourceText && data.version && data.version > current.version) {
+        current.version = data.version
+        current.project_sync_origin = null
+      }
     } catch (error) {
-      // 恢复原值
-      segments.value[index] = segment
+      const current = segments.value[index]
+      if (current?.id === segment.id && current.source_text === sourceText) {
+        segments.value[index] = { ...segment, target_text: current.target_text, target_html: current.target_html,
+          version: current.version, status: current.status, source: current.source }
+        if (activeSentenceId.value === segmentKey) setActiveSentence(segmentKey)
+      }
       throw error
     }
   }
@@ -1894,6 +1947,7 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   async function setProjectSyncDisabled(sentenceId: string, disabled: boolean) {
+    if (!await syncToBackend()) return
     const segmentKey = sentenceId
     const index = getSegmentIndex(segmentKey)
     if (index === -1) {
@@ -1907,18 +1961,20 @@ export const useSegmentStore = defineStore('segment', () => {
     if (!fileId) {
       return
     }
-    const previousSegment = segment
-    const willClearProjectSyncedTarget = Boolean(
-      disabled
-      && previousSegment?.source === 'project_sync'
-      && (previousSegment.target_text || '').trim(),
-    )
     try {
       const { data } = await http.patch<Segment>(
         `/file-records/${fileId}/segments/${segment.sentence_id}/project-sync`,
         { disabled },
       )
-      applyServerSegments([data])
+      const willClearProjectSyncedTarget = disabled && segment.source === 'project_sync'
+        && segment.target_text?.trim() && !data.target_text
+      if (dirtyEntries.value[segmentKey]) {
+        applyServerSegmentMetadata(segmentKey, data)
+        const current = segments.value[getSegmentIndex(segmentKey)]
+        if (current) current.project_sync_disabled = data.project_sync_disabled
+      } else {
+        applyServerSegment(withSegmentFileContext(data, fileId))
+      }
       pushToast({
         tone: 'success',
         title: disabled ? '已关闭项目同步' : '已开启项目同步',
@@ -2136,69 +2192,83 @@ export const useSegmentStore = defineStore('segment', () => {
     }
   }
 
-  function setActiveSentence(sentenceId: string | null) {
-    // sentenceId 在合并模式下是复合键（${file_record_id}:${sentence_id}）
-    activeSentenceId.value = sentenceId
-    if (sentenceId) {
-      const segment = mergeViewId.value
-        ? segments.value.find((s) => segmentKeyOf(s) === sentenceId)
-        : segments.value.find((s) => s.sentence_id === sentenceId)
-      activeSourceText.value = segment?.source_text || ''
-      activeFileRecordId.value = segment ? fileRecordIdForSegment(segment) : null
-      void loadTermMatches(sentenceId, activeSourceText.value)
-    } else {
-      activeSourceText.value = ''
-      activeFileRecordId.value = null
-    }
+  const termCache = new Map<string, { matches: TermMatch[]; expires: number }>()
+  let termRequest: { key: string; controller: AbortController; promise: Promise<TermMatch[]> } | null = null
+
+  function cancelTermRequest() {
+    termRequest?.controller.abort()
+    termRequest = null
   }
 
-  async function loadTermMatches(sentenceId: string, sourceText: string) {
-    if (!sourceText) {
-      termMatchesMap.value = {
-        ...termMatchesMap.value,
-        [sentenceId]: [],
-      }
+  function setActiveSentence(sentenceId: string | null) {
+    activeSentenceId.value = sentenceId
+    const segment = sentenceId ? segments.value[getSegmentIndex(sentenceId)] : null
+    activeSourceText.value = segment?.source_text || ''
+    activeFileRecordId.value = segment ? fileRecordIdForSegment(segment) : null
+    if (sentenceId) void loadTermMatches(sentenceId, activeSourceText.value)
+    else cancelTermRequest()
+  }
+
+  async function loadTermMatches(sentenceId: string, sourceText: string, refresh = false) {
+    const context = mergeViewId.value
+      ? mergeViewDetail.value?.files.find(file => file.id === activeFileRecordId.value)
+      : fileRecord.value
+    const ids = Array.from(new Set([
+      ...(context?.term_base_ids || []),
+      ...(context?.term_base_id ? [context.term_base_id] : []),
+      ...(context?.qa_term_base_ids || []),
+    ].filter(Boolean)))
+    const key = JSON.stringify([ids, sourceText])
+    if (termRequest?.key !== key || refresh) cancelTermRequest()
+    if (!sourceText || !ids.length) {
+      termMatchesMap.value = {}
       return
     }
-    try {
-      const params = new URLSearchParams({ text: sourceText })
-      const termContext = mergeViewId.value
-        ? mergeViewDetail.value?.files.find((file) => (
-            file.id === (fileRecordIdFromKey(sentenceId) || activeFileRecordId.value)
-          ))
-        : fileRecord.value
-      const boundTermBaseIds = Array.from(new Set([
-        ...(termContext?.term_base_ids || []),
-        ...(termContext?.term_base_id ? [termContext.term_base_id] : []),
-        ...(termContext?.qa_term_base_ids || []),
-      ].filter(Boolean)))
-      if (boundTermBaseIds.length === 0) {
-        termMatchesMap.value = {
-          ...termMatchesMap.value,
-          [sentenceId]: [],
+    const cached = termCache.get(key)
+    if (!refresh && cached && cached.expires > Date.now()) {
+      termMatchesMap.value = { [sentenceId]: cached.matches }
+      return
+    }
+    termMatchesMap.value = {}
+    if (!termRequest) {
+      const controller = new AbortController()
+      const promise = (async () => {
+        // 方向键连续选句时只发最后一次，重复原文共享进行中的请求。
+        await new Promise<void>(resolve => {
+          const timer = window.setTimeout(resolve, 120)
+          controller.signal.addEventListener('abort', () => { window.clearTimeout(timer); resolve() }, { once: true })
+        })
+        if (controller.signal.aborted) return []
+        const params = new URLSearchParams({ text: sourceText })
+        for (const id of ids) params.append('collection_ids', id)
+        const { data } = await http.get<{ matches: TermMatch[]; timed_out?: boolean }>('/termbase/match', {
+          params, signal: controller.signal,
+        })
+        if (!controller.signal.aborted && !data.timed_out) {
+          if (termCache.size >= 100) termCache.delete(termCache.keys().next().value!)
+          termCache.set(key, { matches: data.matches, expires: Date.now() + 15000 })
         }
-        return
-      }
-      for (const termBaseId of boundTermBaseIds) {
-        params.append('collection_ids', termBaseId)
-      }
-      const { data } = await http.get<{ matches: TermMatch[] }>('/termbase/match', {
-        params,
-      })
-      termMatchesMap.value = {
-        ...termMatchesMap.value,
-        [sentenceId]: data.matches,
+        return data.matches
+      })()
+      termRequest = { key, controller, promise }
+    }
+    const request = termRequest
+    try {
+      const matches = await request.promise
+      if (!request.controller.signal.aborted && activeSentenceId.value === sentenceId && activeSourceText.value === sourceText) {
+        termMatchesMap.value = { [sentenceId]: matches }
       }
     } catch {
-      // 静默失败
+      // 术语服务不可用不阻塞编辑。
+    } finally {
+      if (termRequest === request) termRequest = null
     }
   }
 
   function refreshActiveTermMatches() {
-    if (!activeSentenceId.value) {
-      return Promise.resolve()
-    }
-    return loadTermMatches(activeSentenceId.value, activeSourceText.value)
+    termCache.clear()
+    if (!activeSentenceId.value) return Promise.resolve()
+    return loadTermMatches(activeSentenceId.value, activeSourceText.value, true)
   }
 
   function getTermMatches(sentenceId: string): TermMatch[] {
@@ -2210,17 +2280,22 @@ export const useSegmentStore = defineStore('segment', () => {
       window.clearTimeout(syncTimer)
     }
     syncTimer = window.setTimeout(() => {
-      void syncToBackend()
+      void syncToBackend(false)
     }, AUTO_SYNC_DELAY_MS)
   }
 
   async function syncBlurredSegment(segmentKey: string): Promise<void> {
+    const epoch = reviewSyncEpoch
     const generation = (blurSyncGenerationByKey.get(segmentKey) || 0) + 1
     blurSyncGenerationByKey.set(segmentKey, generation)
 
-    // 失焦立即冲刷当前保存队列；请求是异步的，不阻塞焦点切换。
+    const entry = dirtyEntries.value[segmentKey]
+    if (entry && !entry.confirm) {
+      dirtyEntries.value[segmentKey] = { ...entry, sync_on_blur: true }
+    }
+    // 失焦和保存一起提交。若自动保存已在进行，仍用带版本校验的独立接口。
     const saved = await syncToBackend()
-    if (!saved || blurSyncGenerationByKey.get(segmentKey) !== generation) {
+    if (epoch !== reviewSyncEpoch || !saved || blurSyncGenerationByKey.get(segmentKey) !== generation) {
       return
     }
     // 保存过程中若该格又产生了新编辑，等待下一次失焦，不能传播尚未落库的内容。
@@ -2240,7 +2315,8 @@ export const useSegmentStore = defineStore('segment', () => {
     if (reviewMode && !segment.review_sync_group_id) return
     const fileId = fileRecordIdForSegment(segment) ?? fileRecord.value?.id
     const sourceVersion = Number(segment.version || 1)
-    if (!fileId || lastBlurSyncedVersionByKey.get(segmentKey) === sourceVersion) {
+    if (!fileId || lastBlurSyncedVersionByKey.get(segmentKey) === sourceVersion
+        || (!reviewMode && (segment.status === 'confirmed' || !segment.target_text?.trim() || blurEnabledByFile.get(fileId) === false))) {
       return
     }
 
@@ -2257,6 +2333,7 @@ export const useSegmentStore = defineStore('segment', () => {
         mode: reviewMode ? 'review' : 'translation',
         group_id: reviewMode ? segment.review_sync_group_id : undefined,
       })
+      if (epoch !== reviewSyncEpoch || blurSyncGenerationByKey.get(segmentKey) !== generation) return
       if (data.task_id) {
         reviewSyncTasks.set(data.task_id, { key: segmentKey, version: sourceVersion,
           groupId: segment.review_sync_group_id!, generation: data.task_generation ?? 0 })
@@ -2269,6 +2346,7 @@ export const useSegmentStore = defineStore('segment', () => {
         lastBlurSyncedVersionByKey.set(segmentKey, sourceVersion)
       }
     } catch (error: any) {
+      if (epoch !== reviewSyncEpoch || blurSyncGenerationByKey.get(segmentKey) !== generation) return
       if (reviewMode) {
         reviewSyncFailures.value = { ...reviewSyncFailures.value, [segmentKey]: '修订同步未完成，当前编辑已保留。' }
       }
@@ -2280,8 +2358,13 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   async function runSyncToBackend(): Promise<boolean> {
+    const epoch = reviewSyncEpoch
     saving.value = true
-    const allUpdates = Object.entries(dirtyEntries.value) // [segmentKey, payload]
+    const allUpdates = Object.entries(dirtyEntries.value).filter(([key]) => !(key in conflictEntries.value))
+    if (!allUpdates.length) {
+      saving.value = false
+      return false
+    }
     syncMessage.value = translate('stores.segment.syncing', { count: allUpdates.length })
     try {
       if (mergeViewId.value) {
@@ -2289,26 +2372,35 @@ export const useSegmentStore = defineStore('segment', () => {
         const grouped = new Map<string, Array<{ key: string; payload: SegmentUpdatePayload }>>()
         for (const [key, payload] of allUpdates) {
           const fileId = payload.file_record_id
-          if (!fileId) {
-            continue
-          }
+          if (!fileId) throw new Error("缺少文件编号")
           const list = grouped.get(fileId) || []
           list.push({ key, payload })
           grouped.set(fileId, list)
         }
-        const results = await Promise.all(
-          Array.from(grouped.entries()).map(([fileId, items]) =>
-            syncOneFile(fileId, items).then((res) => ({ fileId, items, data: res.data })),
-          ),
-        )
-        return reconcileMergeSync(results)
+        const files = [...grouped]
+        const results = []
+        let failure: unknown
+        for (let i = 0; i < files.length; i += 3) {
+          const batch = await Promise.allSettled(files.slice(i, i + 3).map(async ([fileId, items]) => {
+            const { data } = await syncOneFile(fileId, items)
+            return { fileId, items, data }
+          }))
+          if (epoch !== reviewSyncEpoch) return false
+          for (const result of batch) {
+            if (result.status === 'fulfilled') results.push(result.value)
+            else failure = result.reason
+          }
+        }
+        const ok = results.length > 0 && reconcileMergeSync(results)
+        if (failure) throw failure
+        return ok
       }
 
-      // 单文件模式
-      const result = await syncOneFile(fileRecord.value!.id, allUpdates.map(([key, payload]) => ({ key, payload })))
-      const ok = reconcileSingleSync(fileRecord.value!.id, result)
-      return ok
+      const fileId = fileRecord.value!.id
+      const result = await syncOneFile(fileId, allUpdates.map(([key, payload]) => ({ key, payload })))
+      return epoch === reviewSyncEpoch && reconcileSingleSync(fileId, result)
     } catch (error) {
+      if (epoch !== reviewSyncEpoch) return false
       if (isEditLockedError(error)) {
         const message = getEditLockedMessage(error)
         syncMessage.value = message
@@ -2331,11 +2423,11 @@ export const useSegmentStore = defineStore('segment', () => {
       scheduleSync()
       return false
     } finally {
-      saving.value = false
+      if (epoch === reviewSyncEpoch) saving.value = false
     }
   }
 
-  async function syncToBackend(): Promise<boolean> {
+  async function syncToBackend(drain = true): Promise<boolean> {
     if (dirtyCount.value === 0) {
       return true
     }
@@ -2350,7 +2442,7 @@ export const useSegmentStore = defineStore('segment', () => {
         return false
       }
       // 当前保存过程中可能又产生了新编辑；翻页、切页等显式动作要等待这些修改落库。
-      return dirtyCount.value === 0 ? true : syncToBackend()
+      return !drain || dirtyCount.value === 0 || syncToBackend()
     }
 
     if (syncTimer !== null) {
@@ -2358,12 +2450,15 @@ export const useSegmentStore = defineStore('segment', () => {
       syncTimer = null
     }
 
-    syncPromise = runSyncToBackend()
+    const request = runSyncToBackend()
+    syncPromise = request
+    let saved: boolean
     try {
-      return await syncPromise
+      saved = await request
     } finally {
-      syncPromise = null
+      if (syncPromise === request) syncPromise = null
     }
+    return saved && drain && dirtyCount.value > 0 ? syncToBackend() : saved
   }
 
   /** 对单个文件执行批量 PUT；返回该文件的服务端响应（segments/conflicts/auto_tm/project_sync）。 */
@@ -2371,9 +2466,11 @@ export const useSegmentStore = defineStore('segment', () => {
     fileId: string,
     items: Array<{ key: string; payload: SegmentUpdatePayload }>,
   ) {
+    const epoch = reviewSyncEpoch
     const updates = items.map((item) => item.payload)
     const { data } = await http.put<{
       updated_count: number
+      blur_sync_enabled?: boolean
       conflicts?: SegmentConflictResponse[]
       auto_tm?: {
         queued_count: number
@@ -2387,6 +2484,24 @@ export const useSegmentStore = defineStore('segment', () => {
     }>(`/file-records/${fileId}/segments`, {
       updates,
     })
+    if (epoch !== reviewSyncEpoch) return { data, items }
+    const acknowledged = new Set([
+      ...(data.segments || []).map(row => row.sentence_id),
+      ...(data.conflicts || []).map(row => row.sentence_id),
+    ])
+    if (updates.some(item => !acknowledged.has(item.sentence_id))) {
+      throw new Error('部分句段未保存，请刷新检查句段状态。')
+    }
+    if (typeof data.blur_sync_enabled === 'boolean') {
+      blurEnabledByFile.set(fileId, data.blur_sync_enabled)
+      const saved = new Map((data.segments || []).map(row => [row.sentence_id, row]))
+      for (const { key, payload } of items) {
+        const row = saved.get(payload.sentence_id)
+        if (payload.sync_on_blur && row && !(row.review_sync_enabled && payload.track_revision)) {
+          lastBlurSyncedVersionByKey.set(key, row.version)
+        }
+      }
+    }
     if (mergeViewId.value) {
       data.segments = (data.segments || []).map((segment) => withSegmentFileContext(segment, fileId))
     }
@@ -2396,7 +2511,7 @@ export const useSegmentStore = defineStore('segment', () => {
   /** 单文件保存后：应用服务端段、清成功 dirty、处理冲突，返回是否成功。 */
   function reconcileSingleSync(fileId: string, result: ReturnType<typeof syncOneFile> extends Promise<infer R> ? R : never): boolean {
     const { data, items } = result
-    void loadRevisions(fileId)
+    void loadVisibleRevisions().catch(() => {})
     const nextDirtyEntries = { ...dirtyEntries.value }
     const syncedSentenceIds: string[] = []
     const payloadByKey = new Map(items.map((item) => [item.key, item.payload]))
@@ -2435,7 +2550,7 @@ export const useSegmentStore = defineStore('segment', () => {
       const currentEntry = nextDirtyEntries[key]
       if (
         isSameDirtyPayload(currentEntry, payload)
-        && (updatedSentenceIds.size === 0 || updatedSentenceIds.has(payload.sentence_id))
+        && updatedSentenceIds.has(payload.sentence_id)
         && !conflictSentenceIds.has(payload.sentence_id)
       ) {
         delete nextDirtyEntries[key]
@@ -2481,7 +2596,6 @@ export const useSegmentStore = defineStore('segment', () => {
         }
         applyServerSegment(segment, false)
       }
-      void loadVisibleRevisions()
       const updatedSentenceIds = new Set((result.data.segments || []).map((segment) => segment.sentence_id))
       const sensitiveConflicts = (result.data.conflicts || []).filter((conflict) => {
         const key = buildSegmentKey(result.fileId, conflict.sentence_id)
@@ -2505,7 +2619,7 @@ export const useSegmentStore = defineStore('segment', () => {
         const currentEntry = nextDirtyEntries[key]
         if (
           isSameDirtyPayload(currentEntry, payload)
-          && (updatedSentenceIds.size === 0 || updatedSentenceIds.has(payload.sentence_id))
+          && updatedSentenceIds.has(payload.sentence_id)
           && !conflictSentenceIds.has(payload.sentence_id)
         ) {
           delete nextDirtyEntries[key]
@@ -2518,6 +2632,7 @@ export const useSegmentStore = defineStore('segment', () => {
         applySyncConflicts(sensitiveConflicts, result.fileId)
       }
     }
+    void loadVisibleRevisions().catch(() => {})
     const statusStatsByFileId = new Map(
       results
         .filter((result) => result.data.status_stats)
@@ -2575,16 +2690,14 @@ export const useSegmentStore = defineStore('segment', () => {
   }
 
   function finishSyncState(hadConflict: boolean): boolean {
-    if (hadConflict) {
+    if (hadConflict || conflictCount.value > 0) {
       syncMessage.value = '检测到协同冲突，本地修改已保留。'
       pushToast({
         tone: 'warn',
         title: '保存遇到协同冲突',
         message: '其他用户已更新同一句段，请确认后再保存。',
       })
-      if (dirtyCount.value > 0) {
-        scheduleSync()
-      }
+      if (Object.keys(dirtyEntries.value).some(key => !(key in conflictEntries.value))) scheduleSync()
       return false
     }
     const syncedAt = new Date()
@@ -2835,7 +2948,7 @@ export const useSegmentStore = defineStore('segment', () => {
     targetText: string,
     source = 'llm',
     status?: string | null,
-    llmInfo: { provider?: string | null, model?: string | null } = {},
+    llmInfo: { provider?: string | null, model?: string | null, sources?: Segment['official_name_sources'] } = {},
     fileRecordId?: string | null,
   ) {
     // 合并模式：LLM 端点返回真实 sentence_id，需用文件 id 拼复合键定位。
@@ -2856,6 +2969,7 @@ export const useSegmentStore = defineStore('segment', () => {
       target_text: targetText,
       source,
       status: nextStatus,
+      official_name_sources: llmInfo.sources ?? currentSegment.official_name_sources,
       llm_provider: isLLMSource ? (llmInfo.provider ?? currentSegment.llm_provider ?? null) : null,
       llm_model: isLLMSource ? (llmInfo.model ?? currentSegment.llm_model ?? null) : null,
     }
@@ -3107,6 +3221,7 @@ export const useSegmentStore = defineStore('segment', () => {
         {
           provider: typeof data.provider === 'string' ? data.provider : null,
           model: typeof data.model === 'string' ? data.model : null,
+          sources: Array.isArray(data.official_name_sources) ? data.official_name_sources : [],
         },
         eventFileRecordId,
       )
@@ -3357,6 +3472,7 @@ export const useSegmentStore = defineStore('segment', () => {
     mergeViewGroups,
     segmentKeyOf,
     getPendingRevision,
+    getSegmentIndex,
     getRevisionTrace,
     startRevisionTracking,
     stopRevisionTracking,
@@ -3387,6 +3503,8 @@ export const useSegmentStore = defineStore('segment', () => {
     getInlineSpellingIssues,
     setLiveSpellingEnabled,
     syncToBackend,
+    pollSegmentChanges,
+    stopWorkbenchRequests,
     syncBlurredSegment,
     acceptRevision,
     rejectRevision,

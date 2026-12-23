@@ -241,7 +241,7 @@ from app.services.guideline_repository import (
     save_guideline_template,
     update_guideline_template,
 )
-from app.services.entity_verification import apply_verified, verify_names
+from app.services.entity_verification import apply_verified, save_name_sources, verify_names
 from app.services.glossary_matcher import build_glossary_matches_by_text
 from app.services.reference_sync_service import attach_project_reference_bases_to_file
 from app.services.llm_service import (
@@ -801,6 +801,7 @@ async def _dispatch_project_segment_sync(*_legacy_args: Any) -> None:
     if await _enqueue_arq_job(
         "project_segment_sync_job",
         queue_name=ARQ_SEGMENT_SYNC_QUEUE_NAME,
+        job_id=f"segment-sync:{int(datetime.now().timestamp() * 4)}",
     ):
         return
     await asyncio.to_thread(run_project_sync_outbox_once)
@@ -1796,6 +1797,9 @@ class AutoTMWorkerSettings:
         auto_tm_background_job,
         auto_tm_rematch_background_job,
     ]
+    if arq_func:
+        from arq import cron
+        cron_jobs = [cron(auto_tm_background_job, second={0, 30}, run_at_startup=True)]
     redis_settings = _build_arq_redis_settings(get_settings().redis_url or "redis://localhost:6379/0")
 
 
@@ -1810,6 +1814,10 @@ class SegmentSyncWorkerSettings:
     functions = [
         project_segment_sync_job,
     ]
+    # 唤醒任务可合并；提交与入队之间进程退出、锁超时、租约过期时也会恢复。
+    if arq_func:
+        from arq import cron
+        cron_jobs = [cron(project_segment_sync_job, second=set(range(0, 60, 5)), run_at_startup=True)]
     redis_settings = _build_arq_redis_settings(get_settings().redis_url or "redis://localhost:6379/0")
 
 
@@ -1879,6 +1887,7 @@ class SegmentUpdate(BaseModel):
     track_revision: bool = True
     base_version: int | None = None
     confirm: bool = False
+    sync_on_blur: bool = False
 
 
 class SegmentSourceUpdate(BaseModel):
@@ -1999,6 +2008,7 @@ class LLMTranslateRequest(BaseModel):
     sentence_id: str | None = None
     translation_unit: Literal["paragraph", "sentence"] = "paragraph"
     verify_official_names: bool = False
+    name_search_provider: Literal["openrouter", "tavily"] = "openrouter"
     translation_scenario: LLMTranslationScenario = "standard"
     translation_guidelines: str = ""
     guideline_template_id: str | None = None
@@ -2073,6 +2083,7 @@ class PretranslationRunRequest(BaseModel):
     llm_model: str | None = Field(default=None, max_length=120)
     llm_translation_unit: Literal["paragraph", "sentence"] = "paragraph"
     verify_official_names: bool = False
+    name_search_provider: Literal["openrouter", "tavily"] = "openrouter"
     llm_translation_scenario: LLMTranslationScenario = "standard"
     guideline_template_id: str | None = None
     temporary_prompt: str = Field(default="", max_length=8000)
@@ -2460,6 +2471,7 @@ async def _run_pretranslation_llm_stage(task_id: UUID, options: dict[str, Any]) 
         model=requested_model,
         translation_unit=options.get("llm_translation_unit") or "paragraph",
         verify_official_names=options.get("verify_official_names", False),
+        name_search_provider=options.get("name_search_provider", "openrouter"),
         translation_scenario=options.get("llm_translation_scenario") or "standard",
         guideline_template_id=options.get("guideline_template_id") or None,
         temporary_prompt=options.get("temporary_prompt") or "",
@@ -12022,7 +12034,7 @@ def _build_segment_workflow_context(
     file_record: FileRecord,
     current_user: User | None,
 ) -> tuple[dict[UUID, ProjectWorkflowStep], list[SegmentWritableAssignment] | None, bool]:
-    _assign_file_segments_to_first_workflow_step(db, file_record)
+    # 序列化会把未分配阶段映射到首阶段，读取上下文无需对全文件执行 UPDATE。
     workflow_steps = _load_project_workflow_steps(db, file_record.project_id)
     can_manage = _can_manage_workflow(current_user)
     writable_assignments: list[SegmentWritableAssignment] | None = None
@@ -12061,6 +12073,13 @@ def _build_target_automatic_numbering_text_map(
             getattr(file_record, "id", None),
         )
         return {}
+
+
+def _numbering_for_changes(file_record: FileRecord, segments: list[Segment]) -> dict[str, str]:
+    if not any(get_automatic_numbering_text(source_text=row.source_text, display_text=row.display_text)
+               for row in segments):
+        return {}
+    return _build_target_automatic_numbering_text_map(file_record)
 
 
 def _serialize_project_sync_origin(seg: Segment) -> dict | None:
@@ -12250,6 +12269,8 @@ def _serialize_workbench_segment(
         try:
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else raw_meta
             if isinstance(meta, dict):
+                if isinstance(meta.get("official_name_sources"), list):
+                    payload["official_name_sources"] = meta["official_name_sources"]
                 if "merge_confidence" in meta:
                     payload["merge_confidence"] = meta.get("merge_confidence")
                 if "is_merged" in meta:
@@ -12374,6 +12395,7 @@ def _notify_tm_collections_changed(
     collection_ids: list[UUID],
     *,
     source_file_record_id: UUID | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> int:
     queued_count = register_project_collections_rematch_work(
         db,
@@ -12381,6 +12403,11 @@ def _notify_tm_collections_changed(
         source_file_record_id=source_file_record_id,
     )
     if queued_count <= 0:
+        return 0
+    if background_tasks is not None:
+        # 单条 TM 编辑只需提交重匹配队列，导入等需要实际统计值的调用保留原路径。
+        db.commit()
+        background_tasks.add_task(_dispatch_auto_tm_rematch_background)
         return 0
     return process_due_auto_tm_rematches(db, force=True)
 
@@ -13732,7 +13759,6 @@ def get_file_record_segment_changes(
         raise HTTPException(status_code=404, detail="文件不存在。")
 
     _require_file_record_read_access(file_record, current_user)
-    _assign_file_segments_to_first_workflow_step(db, file_record)
     since_dt, since_id = _parse_segment_change_cursor(since)
     safe_limit = _normalize_segment_page_limit(limit)
     cursor_condition = Segment.updated_at > since_dt
@@ -13747,15 +13773,7 @@ def get_file_record_segment_changes(
         file_record,
         current_user,
     )
-    changed_query = _apply_segment_assignment_visibility_filter(
-        db,
-        db.query(Segment).filter(
-            Segment.file_record_id == file_record_id,
-            cursor_condition,
-        ),
-        file_record,
-        current_user,
-    )
+    changed_query = visible_base_query.filter(cursor_condition)
     changed_segments = (
         changed_query
         .order_by(Segment.updated_at.asc(), Segment.id.asc())
@@ -13763,6 +13781,10 @@ def get_file_record_segment_changes(
         .all()
     )
     server_time = datetime.now().isoformat()
+    if not changed_segments:
+        return {"file_record_id": str(file_record_id), "server_time": server_time,
+                "next_cursor": since, "has_more": False, "segments": [],
+                "status_stats": None, "workflow_progress": None}
     has_more = len(changed_segments) >= safe_limit
     next_cursor = _format_segment_change_cursor(changed_segments[-1]) if changed_segments else since
     workflow_step_by_id, writable_workflow_assignments, can_manage = _build_segment_workflow_context(
@@ -13770,7 +13792,7 @@ def get_file_record_segment_changes(
         file_record,
         current_user,
     )
-    target_automatic_numbering_by_sentence_id = _build_target_automatic_numbering_text_map(file_record)
+    target_automatic_numbering_by_sentence_id = _numbering_for_changes(file_record, changed_segments)
     qa_issues_by_segment_id = _load_workbench_segment_qa_issues(db, changed_segments)
     display_index_map = _get_segment_display_index_map(db, file_record_id, changed_segments)
     return {
@@ -14229,6 +14251,18 @@ def get_file_record_preview(
     }
 
 
+def _set_workbench_match_timeout(db: Session) -> None:
+    """只作用于当前请求的 PostgreSQL 事务，连接归还池时自动恢复。"""
+    if not isinstance(db, Session) or db.get_bind().dialect.name != "postgresql":
+        return
+    settings = get_settings()
+    timeout = settings.workbench_match_statement_timeout_ms
+    if settings.tm_match_statement_timeout_ms > 0:
+        timeout = min(timeout, settings.tm_match_statement_timeout_ms)
+    db.execute(select(func.set_config("statement_timeout", f"{timeout}ms", True)))
+    db.info["workbench_match_timeout"] = timeout
+
+
 def _is_statement_timeout_error(exc: BaseException) -> bool:
     message = str(exc).lower()
     return (
@@ -14296,8 +14330,11 @@ def get_segment_tm_candidates(
         matcher_collection_ids = collection_ids
 
     timed_out = False
+    exact_fallback = []
     try:
+        _set_workbench_match_timeout(db)
         candidates = get_tm_candidates_for_text(
+            exact_fallback=exact_fallback,
             db=db,
             source_text=segment.source_text,
             similarity_threshold=_normalize_tm_match_threshold(
@@ -14313,13 +14350,16 @@ def get_segment_tm_candidates(
             raise
         db.rollback()
         timed_out = True
-        candidates = []
+        candidates = exact_fallback
         logger.warning(
             "TM candidate lookup timed out file_record_id=%s segment_ref=%s collection_count=%s",
             file_record_id,
             segment_ref,
             len(collection_ids),
         )
+    finally:
+        if isinstance(db, Session):
+            db.info.pop("workbench_match_timeout", None)
 
     return {
         "segment_id": str(segment.id),
@@ -15588,6 +15628,62 @@ def get_merge_view_segment_position(
     }
 
 
+@router.post("/merge-views/{view_id}/segments/changes")
+def get_merge_view_segment_changes(
+    view_id: UUID,
+    versions: dict[UUID, int],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """只校验当前页的版本；同名 sentence_id 由文件和句段 UUID 区分。"""
+    if len(versions) > SEGMENT_PAGE_MAX_LIMIT:
+        raise HTTPException(422, "一次只能检查一页句段。")
+    _, _, files = _get_merge_view_context(db, view_id, current_user)
+    changed: dict[UUID, list[UUID]] = {}
+    for row in db.query(Segment.file_record_id, Segment.id, Segment.version).filter(
+        Segment.id.in_(versions.keys()), Segment.file_record_id.in_([file.id for file in files]),
+    ):
+        if int(row.version or 1) > versions[row.id]:
+            changed.setdefault(row.file_record_id, []).append(row.id)
+
+    result = []
+    file_stats = {}
+    for file in files:
+        if file.id not in changed:
+            continue
+        rows = _apply_segment_assignment_visibility_filter(
+            db, db.query(Segment).filter(Segment.file_record_id == file.id, Segment.id.in_(changed[file.id])),
+            file, current_user,
+        ).all()
+        if not rows:
+            continue
+        if can_access_all_projects(current_user):
+            file_stats[file.id] = _get_segment_status_stats(db, file.id)
+        else:
+            visible = _apply_segment_assignment_visibility_filter(
+                db, db.query(Segment).filter(Segment.file_record_id == file.id), file, current_user,
+            )
+            file_stats[file.id] = _get_segment_status_stats_for_query(visible)
+        steps, assignments, can_manage = _build_segment_workflow_context(db, file, current_user)
+        indexes = _get_segment_display_index_map(db, file.id, rows)
+        issues = _load_workbench_segment_qa_issues(db, rows)
+        numbering = _numbering_for_changes(file, rows)
+        for row in rows:
+            payload = _serialize_workbench_segment(
+                row, display_index=indexes.get(row.id), source_filename=get_file_record_source_filename(file),
+                target_automatic_numbering_by_sentence_id=numbering, qa_issues_by_segment_id=issues,
+                workflow_step_by_id=steps, writable_workflow_assignments=assignments, can_manage=can_manage,
+            )
+            # 前端保留合并页已有的全局序号；权限仍按文件内序号校验。
+            payload.update(file_record_id=str(file.id), filename=file.filename)
+            result.append(payload)
+    return {
+        "segments": result,
+        "file_stats": file_stats,
+        "file_progress": _get_file_workflow_progress(db, list(file_stats)),
+    }
+
+
 @router.get("/merge-views/{view_id}/segments")
 def get_merge_view_segments(
     view_id: UUID,
@@ -16128,19 +16224,14 @@ def update_segment(
     current_segment = (
         db.query(Segment)
         .filter(Segment.file_record_id == file_record_id, Segment.sentence_id == sentence_id)
+        .with_for_update(of=Segment)
+        .populate_existing()
         .first()
     )
     if not current_segment:
         raise HTTPException(status_code=404, detail="片段不存在。")
     _require_segment_work_access(db, file_record, current_segment, current_user)
     if update.base_version is not None:
-        current_segment = (
-            db.query(Segment)
-            .filter(Segment.file_record_id == file_record_id, Segment.sentence_id == sentence_id)
-            .first()
-        )
-        if not current_segment:
-            raise HTTPException(status_code=404, detail="片段不存在。")
         current_version = int(current_segment.version or 1)
         if current_version != update.base_version and not _can_auto_merge_stale_segment(
             current_segment,
@@ -16153,7 +16244,7 @@ def update_segment(
                 file_record,
                 current_user,
             )
-            target_automatic_numbering_by_sentence_id = _build_target_automatic_numbering_text_map(file_record)
+            target_automatic_numbering_by_sentence_id = _numbering_for_changes(file_record, [current_segment])
             qa_issues_by_segment_id = _load_workbench_segment_qa_issues(db, [current_segment])
             display_index_map = _get_segment_display_index_map(db, file_record_id, [current_segment])
             conflict = SegmentUpdateConflict(
@@ -16215,15 +16306,15 @@ def update_segment(
     db.commit()
     db.refresh(segment)
     publish_segment_changes([file_record_id])
-    _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
     _schedule_project_segment_sync_processing(background_tasks, project_sync_queued_count)
+    _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
     project_sync_summary = empty_project_segment_sync_summary()
     workflow_step_by_id, writable_workflow_assignments, can_manage = _build_segment_workflow_context(
         db,
         file_record,
         current_user,
     )
-    target_automatic_numbering_by_sentence_id = _build_target_automatic_numbering_text_map(file_record)
+    target_automatic_numbering_by_sentence_id = _numbering_for_changes(file_record, [current_segment])
     response_segments = [segment]
     qa_issues_by_segment_id = _load_workbench_segment_qa_issues(db, response_segments)
     display_index_map = _get_segment_display_index_map(db, file_record_id, response_segments)
@@ -16274,6 +16365,8 @@ def update_segment_source(
     existing_segment = (
         db.query(Segment)
         .filter(Segment.file_record_id == file_record_id, Segment.sentence_id == sentence_id)
+        .with_for_update(of=Segment)
+        .populate_existing()
         .first()
     )
     if not existing_segment:
@@ -16289,7 +16382,9 @@ def update_segment_source(
     if not segment:
         raise HTTPException(status_code=404, detail="片段不存在。")
 
+    publish_segment_changes([file_record_id])
     return {
+        "version": segment.version,
         "id": segment.id,
         "sentence_id": segment.sentence_id,
         "source_text": segment.source_text,
@@ -16417,6 +16512,8 @@ def update_segment_project_sync(
     segment = (
         db.query(Segment)
         .filter(Segment.file_record_id == file_record_id, Segment.sentence_id == sentence_id)
+        .with_for_update(of=Segment)
+        .populate_existing()
         .first()
     )
     if not segment:
@@ -16432,13 +16529,14 @@ def update_segment_project_sync(
         segment.last_modified_by_id = current_user.id
         segment.version = int(segment.version or 1) + 1
     db.commit()
+    publish_segment_changes([file_record_id])
     db.refresh(segment)
     workflow_step_by_id, writable_workflow_assignments, can_manage = _build_segment_workflow_context(
         db,
         file_record,
         current_user,
     )
-    target_automatic_numbering_by_sentence_id = _build_target_automatic_numbering_text_map(file_record)
+    target_automatic_numbering_by_sentence_id = _numbering_for_changes(file_record, [segment])
     display_index_map = _get_segment_display_index_map(db, file_record_id, [segment])
     return _serialize_workbench_segment(
         segment,
@@ -16540,6 +16638,9 @@ def disable_file_record_project_sync(
     segments = (
         db.query(Segment)
         .filter(Segment.file_record_id == file_record_id)
+        .order_by(Segment.id)
+        .with_for_update(of=Segment)
+        .populate_existing()
         .all()
     )
     writable_segments = _filter_writable_segments(db, file_record, current_user, segments)
@@ -16547,6 +16648,7 @@ def disable_file_record_project_sync(
     if summary.updated_count:
         sync_file_record_status(db, file_record_id)
     db.commit()
+    publish_segment_changes([file_record_id])
     return ProjectSyncDisableResponse(**summary.to_dict())
 
 
@@ -16602,7 +16704,9 @@ def update_project_sync_for_project(
 ) -> ProjectSyncDisableResponse:
     """开启或关闭项目下全部文件的项目同步。关闭时清空项目同步生成的译文。"""
     summary = _set_project_sync_disabled_for_project(db, project_id, payload.disabled, current_user)
+    affected = {row.file_record_id for row in summary.updated_segments}
     db.commit()
+    publish_segment_changes(affected)
     return ProjectSyncDisableResponse(**summary.to_dict())
 
 
@@ -16614,7 +16718,9 @@ def disable_project_sync_for_project(
 ) -> ProjectSyncDisableResponse:
     """一键关闭项目下全部文件的项目同步，并清空项目同步生成的译文。"""
     disable_summary = _set_project_sync_disabled_for_project(db, project_id, True, current_user)
+    affected = {row.file_record_id for row in disable_summary.updated_segments}
     db.commit()
+    publish_segment_changes(affected)
     return ProjectSyncDisableResponse(**disable_summary.to_dict())
 
 
@@ -17126,10 +17232,13 @@ def batch_update(
                 Segment.file_record_id == file_record_id,
                 Segment.sentence_id.in_(requested_sentence_ids),
             )
+            .order_by(Segment.id.asc())
+            .with_for_update(of=Segment)
+            .populate_existing()
             .all()
         )
-        for target_segment in target_segments:
-            _require_segment_work_access(db, file_record, target_segment, current_user)
+        if len(_filter_writable_segments(db, file_record, current_user, target_segments)) != len(target_segments):
+            raise HTTPException(status_code=403, detail="当前账号没有编辑该流程阶段句段的权限。")
     result = batch_update_segments(
         db=db,
         file_record_id=file_record_id,
@@ -17149,18 +17258,20 @@ def batch_update(
         file_record=file_record,
         segments=result.updated_segments,
         current_user=current_user,
+        blur_sentence_ids={item.sentence_id for item in batch.updates if item.sync_on_blur},
     )
     db.commit()
-    publish_segment_changes([file_record_id])
-    _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
+    if result.updated_count:
+        publish_segment_changes([file_record_id])
     _schedule_project_segment_sync_processing(background_tasks, project_sync_queued_count)
+    _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
     project_sync_summary = empty_project_segment_sync_summary()
     workflow_step_by_id, writable_workflow_assignments, can_manage = _build_segment_workflow_context(
         db,
         file_record,
         current_user,
     )
-    target_automatic_numbering_by_sentence_id = _build_target_automatic_numbering_text_map(file_record)
+    target_automatic_numbering_by_sentence_id = _numbering_for_changes(file_record, result.updated_segments)
     response_segments = [*result.updated_segments]
     qa_issues_by_segment_id = _load_workbench_segment_qa_issues(db, response_segments)
     display_index_map = _get_segment_display_index_map(db, file_record_id, response_segments)
@@ -17169,6 +17280,7 @@ def batch_update(
     _schedule_local_qa_for_segments(background_tasks, file_record, response_segments)
     return {
         "updated_count": result.updated_count,
+        "blur_sync_enabled": project_sync_blur_enabled_for_project(file_record.project_id),
         "conflicts": [_serialize_segment_update_conflict(conflict) for conflict in result.conflicts],
         "auto_tm": auto_tm_summary.to_dict(),
         "project_sync": project_sync_summary.to_dict(),
@@ -17275,8 +17387,8 @@ def batch_update_segment_confirmation(
         sync_file_record_status(db, file_record_id)
         db.commit()
         publish_segment_changes([file_record_id])
-        _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
         _schedule_project_segment_sync_processing(background_tasks, project_sync_queued_count)
+        _schedule_auto_tm_processing(background_tasks, auto_tm_summary)
 
     return {
         "updated_count": updated_count,
@@ -18302,6 +18414,8 @@ async def llm_translate_file_record(
     }
 
     current_user_id = current_user.id if current_user else None
+    name_project_id = file_record.project_id if body.verify_official_names else None
+    sources_by_sentence: dict[str, list[dict]] = {}
 
     def _expand_sentence_ids(representative_sentence_id: str) -> list[str]:
         return deduplication.result_sentence_ids_by_representative.get(
@@ -18439,6 +18553,8 @@ async def llm_translate_file_record(
                             segment.source_word_count = segment.source_word_count or count_source_words(segment.source_text)
                             segment.llm_provider = result.provider
                             segment.llm_model = result.model
+                            name_sources = save_name_sources(
+                                segment, sources_by_sentence.get(result.sentence_id, []))
                             apply_segment_status(segment, _resolve_unconfirmed_segment_status(segment))
                             reject_stale_manual_revisions_for_segment(
                                 fdb,
@@ -18487,6 +18603,7 @@ async def llm_translate_file_record(
                             "source": segment.source,
                             "provider": result.provider,
                             "model": result.model,
+                            "official_name_sources": name_sources,
                         },
                     ))
 
@@ -18571,7 +18688,8 @@ async def llm_translate_file_record(
         if body.verify_official_names:
             items = []
             events = verify_names(prepared_tasks, source_language, target_language,
-                                  body.provider, requested_model, current_user_id)
+                                  body.provider, requested_model, current_user_id, body.name_search_provider,
+                                  project_id=name_project_id)
             pending = None
             try:
                 while True:
@@ -18587,7 +18705,7 @@ async def llm_translate_file_record(
                         break
                     items.extend(event.get("items", []))
                     yield _sse_event("official_names", event)
-                prepared_tasks = apply_verified(prepared_tasks, items)
+                prepared_tasks = apply_verified(prepared_tasks, items, sources_by_sentence)
             except Exception as exc:
                 logger.warning("Official name verification skipped (%s)", type(exc).__name__)
                 yield _sse_event("official_names", {"stage": "failed"})
@@ -20026,6 +20144,7 @@ def download_tm_export_task(task_id: str):
 def add_tm_collection_entry(
     collection_id: UUID,
     payload: TMEntryUpdatePayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_business_manager),
 ):
@@ -20041,6 +20160,7 @@ def add_tm_collection_entry(
             source_language=collection.source_language,
             target_language=collection.target_language,
         ),
+        background_tasks,
         db,
         current_user,
     )
@@ -20054,6 +20174,7 @@ def add_tm_collection_entry(
 @router.post("/tm/add", include_in_schema=False)
 def add_tm_entry(
     entry: TMEntry,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_business_manager),
 ):
@@ -20096,7 +20217,7 @@ def add_tm_entry(
         existing.last_modified_by_id = current_user.id
         db.commit()
         sync_tm_embeddings(db, [(existing.id, existing.source_text)])
-        _notify_tm_collections_changed(db, [existing.collection_id] if existing.collection_id else [])
+        _notify_tm_collections_changed(db, [existing.collection_id] if existing.collection_id else [], background_tasks=background_tasks)
         return {"status": "updated", "id": existing.id, "message": "已更新现有记录。"}
 
     # 不存在，新增
@@ -20115,7 +20236,7 @@ def add_tm_entry(
     db.commit()
     db.refresh(tm)
     sync_tm_embeddings(db, [(tm.id, tm.source_text)])
-    _notify_tm_collections_changed(db, [tm.collection_id] if tm.collection_id else [])
+    _notify_tm_collections_changed(db, [tm.collection_id] if tm.collection_id else [], background_tasks=background_tasks)
 
     return {"status": "created", "id": tm.id, "message": "已添加新记录。"}
 
@@ -20125,6 +20246,7 @@ def add_tm_entry(
 def update_tm_entry(
     entry_id: UUID,
     payload: TMEntryUpdatePayload,
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -20174,7 +20296,7 @@ def update_tm_entry(
     db.commit()
     db.refresh(entry)
     sync_tm_embeddings(db, [(entry.id, entry.source_text)])
-    _notify_tm_collections_changed(db, [entry.collection_id] if entry.collection_id else [])
+    _notify_tm_collections_changed(db, [entry.collection_id] if entry.collection_id else [], background_tasks=background_tasks)
     return _serialize_tm_entry(entry)
 
 
@@ -20626,14 +20748,22 @@ def match_terms(
         )
         .order_by(func.length(TermEntry.source_text).desc(), TermEntry.updated_at.desc())
     )
-    if case_sensitive:
-        candidate_query = candidate_query.filter(literal(match_text).contains(TermEntry.source_text))
-    else:
-        candidate_query = candidate_query.filter(
-            literal(match_text.lower()).contains(func.lower(TermEntry.source_text))
-        )
-
-    candidate_terms = candidate_query.limit(1000).all()
+    # LIKE 拼接列会把术语里的 % 和 _ 解释成通配符，挤占候选名额。
+    haystack = literal(match_text if case_sensitive else match_text.lower())
+    needle = TermEntry.source_text if case_sensitive else func.lower(TermEntry.source_text)
+    position = func.strpos if db.get_bind().dialect.name == "postgresql" else func.instr
+    candidate_query = candidate_query.filter(position(haystack, needle) > 0)
+    try:
+        _set_workbench_match_timeout(db)
+        candidate_terms = candidate_query.limit(1000).all()
+    except OperationalError as exc:
+        if not _is_statement_timeout_error(exc):
+            raise
+        db.rollback()
+        logger.warning("term candidate lookup timed out collection_count=%s", len(collection_ids))
+        return {"matches": [], "timed_out": True}
+    finally:
+        db.info.pop("workbench_match_timeout", None)
     term_matches = find_non_overlapping_term_text_matches(
         text,
         candidate_terms,
